@@ -93,7 +93,7 @@
             <div v-if="stack.isManagedByDockge && !isAdd && !isEditMode" class="mb-3 platform-row">
                 <span class="badge bg-secondary me-2" :title="'Set in Edit > Extra > Platform'">
                     <font-awesome-icon icon="microchip" class="me-1" />
-                    {{ platformModeLabel(effectivePlatformMode) }}<span v-if="!stackPlatform"> (node default)</span>
+                    {{ !stackPlatform && effectivePlatformMode === "auto" ? "Platform: auto-detect" : platformModeLabel(effectivePlatformMode) }}<span v-if="!stackPlatform && effectivePlatformMode !== 'auto'"> (node default)</span>
                 </span>
                 <span v-if="hostPlatform" class="badge bg-dark me-2">Host: {{ hostPlatform }}</span>
                 <button class="btn btn-sm btn-normal" :disabled="platformPreviewLoading" @click="previewPlatform">
@@ -201,14 +201,15 @@
                             <div class="mb-2">
                                 <label class="form-label">Platform (CPU architecture)</label>
                                 <select v-model="stackPlatform" class="form-select">
-                                    <option value="">Node default ({{ platformModeLabel(platformDefaultMode) }})</option>
-                                    <option v-for="mode in platformModes" :key="mode" :value="mode">{{ platformModeLabel(mode) }}</option>
+                                    <option value="">{{ platformDefaultMode === "auto" ? "Auto-detect from image (default)" : `Node default: ${platformModeLabel(platformDefaultMode)}` }}</option>
+                                    <option v-for="mode in platformOverrideModes" :key="mode" :value="mode">{{ platformModeLabel(mode) }}</option>
                                 </select>
                                 <div class="form-text">
                                     <span v-if="hostPlatform">Docker host is <strong>{{ hostPlatform }}</strong>. </span>
-                                    Auto runs images natively and, when an image has no build for this CPU (e.g. AMD64-only on ARM64),
-                                    runs it as another platform under QEMU emulation. Emulation is slower than native.
-                                    Services with their own <code>platform:</code> are left alone. Saved as <code>x-dockge.platform</code>.
+                                    Nothing to add to your compose file: Dockge reads each image's manifest and runs the ARM64 or AMD64 build
+                                    that fits this host, using QEMU emulation only when the image has no native build (e.g. AMD64-only on ARM64).
+                                    Pick another option only to override it; that choice is saved as <code>x-dockge.platform</code>.
+                                    Services with their own <code>platform:</code> are left alone.
                                 </div>
                             </div>
                         </div>
@@ -609,6 +610,11 @@ export default {
             },
         },
 
+        // Options offered besides the default; "auto" is only listed when the node default is something else.
+        platformOverrideModes() {
+            return this.platformModes.filter((mode) => mode !== this.platformDefaultMode);
+        },
+
         effectivePlatformMode() {
             return this.stackPlatform || this.platformDefaultMode;
         },
@@ -735,7 +741,7 @@ export default {
 
         platformModeLabel(mode) {
             switch (mode) {
-                case "auto": return "Auto (native, emulate if no native image)";
+                case "auto": return "Auto-detect from image";
                 case "native": return "Native only";
                 case "linux/amd64": return "Force AMD64 (linux/amd64)";
                 case "linux/arm64": return "Force ARM64 (linux/arm64)";

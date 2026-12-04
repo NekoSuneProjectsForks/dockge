@@ -98,7 +98,7 @@
                 <div>
                     <label class="form-label">Default stack platform</label>
                     <select v-model="platformSettings.defaultMode" class="form-select" @change="savePlatformSettings">
-                        <option value="auto">Auto - native, emulate if no native image</option>
+                        <option value="auto">Auto-detect from image (recommended)</option>
                         <option value="native">Native only (upstream Dockge behaviour)</option>
                         <option value="linux/amd64">Force AMD64 (linux/amd64)</option>
                         <option value="linux/arm64">Force ARM64 (linux/arm64)</option>
