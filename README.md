@@ -48,7 +48,7 @@ Requirements:
      - ✅ Fedora
      - ✅ ArchLinux
   - ❌ Debian/Raspbian Buster or lower is not supported
-  - ❌ Windows (Will be supported later)
+  - ✅ Windows 10 / 11 / Server 2022+ (native, with Docker Desktop or Docker in WSL2) - see [Windows](#-windows)
 - Arch: armv7, arm64, amd64 (a.k.a x86_64)
 
 ### Basic
@@ -116,6 +116,40 @@ curl "https://dockge.kuma.pet/compose.yaml?port=5001&stacksPath=/opt/stacks" --o
 
 Interactive compose.yaml generator is available on: 
 https://dockge.kuma.pet
+
+## 🪟 Windows
+
+Dockge runs natively on Windows (no Linux VM for Dockge itself). It drives Docker through either:
+
+- **Docker Desktop** (Linux containers mode) - default, or
+- **Docker Engine inside a WSL2 distro** - pick *Settings → General → Docker Runtime Mode → Windows WSL2 docker* (and optionally the distro name).
+
+Requirements: [Node.js 22 LTS](https://nodejs.org) (22.14+), [Git](https://git-scm.com/download/win), and Docker Desktop or Docker in WSL2.
+
+```powershell
+git clone https://github.com/NekoSuneProjectsForks/dockge.git
+cd dockge
+
+# First run installs dependencies and builds the UI, then starts Dockge on http://localhost:5001
+powershell -ExecutionPolicy Bypass -File .\extra\windows\dockge.ps1
+
+# Custom stacks folder / port
+powershell -ExecutionPolicy Bypass -File .\extra\windows\dockge.ps1 -StacksDir D:\stacks -Port 5001
+
+# After git pull
+powershell -ExecutionPolicy Bypass -File .\extra\windows\dockge.ps1 -Rebuild
+```
+
+Or just double-click `extra\windows\dockge.cmd`.
+
+Notes:
+
+- Default stacks folder on Windows is `.\stacks` inside the Dockge folder. Set `-StacksDir` (or the `DOCKGE_STACKS_DIR` env var) to use another one.
+- The **Console** page opens PowerShell (or a bash shell inside your WSL distro in WSL2 mode).
+- If `npm ci` fails building `node-pty`, install *Visual Studio Build Tools* with the *Desktop development with C++* workload and run again with `-Rebuild`.
+- To run Dockge at boot, register the script as a scheduled task (*Task Scheduler → At startup*) or wrap `npx tsx ./backend/index.ts` with a service manager such as [NSSM](https://nssm.cc/).
+- Running the Dockge **container** on Docker Desktop also works, but relative bind mounts in your stacks need the stacks path to be identical inside and outside the container, which is awkward with Windows paths. The native install above avoids that.
+- AMD64-only images run on Windows on ARM through Docker Desktop's built-in emulation (see the multi-arch section above).
 
 ## 🧩 AMD64 / ARM64 (multi-arch) stacks
 

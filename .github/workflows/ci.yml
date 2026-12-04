@@ -14,7 +14,7 @@ jobs:
   ci:
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest, ARM, ARM64]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
         node: [22] # Can be changed
     runs-on: ${{ matrix.os }}
     steps:

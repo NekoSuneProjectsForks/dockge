@@ -222,7 +222,7 @@ export class DockgeServer {
             // Be tolerant of slow/large transfers before considering the
             // connection dead (default is 20s).
             pingTimeout: Number(process.env.DOCKGE_PING_TIMEOUT_MS || 300000),
-            allowRequest: (req, callback) => {
+            allowRequest: async (req, callback) => {
                 let isOriginValid = true;
                 const bypass = isDev || process.env.UPTIME_KUMA_WS_ORIGIN_CHECK === "bypass";
 
@@ -237,7 +237,25 @@ export class DockgeServer {
                         try {
                             let originURL = new URL(origin);
 
-                            if (host !== originURL.host) {
+                            // Accept when the origin matches the Host header, or (behind a trusted
+                            // reverse proxy) X-Forwarded-Host. Hostnames are compared without the
+                            // port too, because some proxies / direct IP access drop or rewrite it.
+                            const candidates = [ host ];
+                            if (await Settings.get("trustProxy")) {
+                                const fwd = req.headers["x-forwarded-host"];
+                                if (typeof fwd === "string") {
+                                    candidates.push(...fwd.split(",").map((h) => h.trim()));
+                                }
+                            }
+                            const stripPort = (h : string) => {
+                                const v6 = h.match(/^\[([^\]]+)\]/);
+                                return (v6 ? v6[1] : h.replace(/:\d+$/, "")).toLowerCase();
+                            };
+                            const originHost = originURL.host.toLowerCase();
+                            const originHostname = originURL.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+                            const matched = candidates.some((h) => !!h && (h.toLowerCase() === originHost || stripPort(h) === originHostname));
+
+                            if (!matched) {
                                 isOriginValid = false;
                                 log.error("auth", `Origin (${origin}) does not match host (${host}), IP: ${req.socket.remoteAddress}`);
                             }
@@ -458,6 +476,8 @@ export class DockgeServer {
             isContainer,
             primaryHostname: await Settings.get("primaryHostname"),
             oauthProviders: await getOAuthProvidersForLogin(),
+            // Template for new stacks (Settings > General). Only after login.
+            defaultComposeTemplate: hideVersion ? undefined : (await Settings.get("defaultComposeTemplate") || ""),
             //serverTimezone: await this.getTimezone(),
             //serverTimezoneOffset: this.getTimezoneOffset(),
         });

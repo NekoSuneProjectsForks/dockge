@@ -39,6 +39,12 @@
                     </router-link>
                 </li>
 
+                <li class="nav-item me-2">
+                    <button class="nav-link theme-toggle" :title="$root.isDark ? 'Switch to light theme' : 'Switch to dark theme'" @click="$root.userTheme = $root.isDark ? 'light' : 'dark'">
+                        <font-awesome-icon :icon="$root.isDark ? 'sun' : 'moon'" />
+                    </button>
+                </li>
+
                 <li v-if="$root.loggedIn" class="nav-item">
                     <div class="dropdown dropdown-profile-pic">
                         <div class="nav-link" data-bs-toggle="dropdown">
@@ -166,6 +172,11 @@ export default {
 
 <style lang="scss" scoped>
 @import "../styles/vars.scss";
+
+.theme-toggle {
+    background: none;
+    border: 0;
+}
 
 .nav-link {
     &.status-page {

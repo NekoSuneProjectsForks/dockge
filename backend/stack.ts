@@ -12,6 +12,7 @@ import {
     CREATED_STACK,
     EXITED, getCombinedTerminalName,
     getComposeTerminalName, getContainerExecTerminalName,
+    PAUSED,
     RUNNING, TERMINAL_ROWS,
     UNKNOWN
 } from "../common/util-common";
@@ -145,10 +146,46 @@ export class Stack {
         return this._status;
     }
 
-    validate() {
-        // Check name, allows [a-z][0-9] _ - only
-        if (!this.name.match(/^[a-z0-9_-]+$/)) {
+    /**
+     * New stacks: [a-z0-9_-] only (what docker compose accepts as a project name as-is).
+     */
+    static validateNewName(name : string) {
+        if (!name.match(/^[a-z0-9_-]+$/)) {
             throw new ValidationError("Stack name can only contain [a-z][0-9] _ - only");
+        }
+    }
+
+    /**
+     * Existing stack folders may also use uppercase letters and dots (created outside Dockge),
+     * but never path separators or "..", so path.join(stacksDir, name) cannot escape stacksDir.
+     */
+    static isSafeStackName(name : string) : boolean {
+        return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && !name.includes("..");
+    }
+
+    static validateExistingName(name : string) {
+        if (!Stack.isSafeStackName(name)) {
+            throw new ValidationError("Invalid stack name");
+        }
+    }
+
+    /**
+     * The project name docker compose derives from a folder name
+     * (lowercased, characters other than [a-z0-9_-] removed).
+     */
+    static composeProjectName(name : string) : string {
+        return name.toLowerCase().replace(/[^a-z0-9_-]/g, "");
+    }
+
+    get projectName() : string {
+        return Stack.composeProjectName(this.name);
+    }
+
+    validate(isAdd = false) {
+        if (isAdd) {
+            Stack.validateNewName(this.name);
+        } else {
+            Stack.validateExistingName(this.name);
         }
 
         // Check YAML format
@@ -210,7 +247,7 @@ export class Stack {
      * @param isAdd
      */
     async save(isAdd : boolean) {
-        this.validate();
+        this.validate(isAdd);
 
         let dir = this.path;
 
@@ -251,12 +288,19 @@ export class Stack {
         return exitCode;
     }
 
-    async delete(socket: DockgeSocket) : Promise<number> {
+    /**
+     * @param keepFiles if true, containers are removed but the stack folder (compose, .env, data) stays on disk
+     */
+    async delete(socket: DockgeSocket, keepFiles = false) : Promise<number> {
         const terminalName = getComposeTerminalName(socket.endpoint, this.name);
         const command = await buildDockerCommand(this.server, this.getComposeOptions("down", "--remove-orphans"), this.fullPath);
         let exitCode = await Terminal.exec(this.server, socket, terminalName, command.file, command.args, command.cwd || this.fullPath);
         if (exitCode !== 0) {
             throw new Error("Failed to delete, please check the terminal output for more information.");
+        }
+
+        if (keepFiles) {
+            return exitCode;
         }
 
         // Remove the stack folder
@@ -270,7 +314,7 @@ export class Stack {
 
     async updateStatus() {
         let statusList = await Stack.getStatusList(this.server);
-        let status = statusList.get(this.name);
+        let status = statusList.get(this.name) ?? statusList.get(this.projectName);
 
         if (status) {
             this._status = status;
@@ -348,8 +392,16 @@ export class Stack {
 
         let composeList = JSON.parse(res.stdout.toString());
 
+        // Folder names like "MyApp" or "my.app" become compose project "myapp".
+        const byProjectName = new Map<string, Stack>();
+        for (const s of stackList.values()) {
+            byProjectName.set(s.projectName, s);
+        }
+
+        const containerStates = await this.getProjectContainerStates(server, composeList);
+
         for (let composeStack of composeList) {
-            let stack = stackList.get(composeStack.Name);
+            let stack = stackList.get(composeStack.Name) || byProjectName.get(composeStack.Name);
 
             // This stack probably is not managed by Dockge, but we still want to show it
             if (!stack) {
@@ -361,7 +413,7 @@ export class Stack {
                 stackList.set(composeStack.Name, stack);
             }
 
-            stack._status = this.statusConvert(composeStack.Status);
+            stack._status = this.resolveComposeStatus(composeStack, containerStates);
             stack._configFilePath = composeStack.ConfigFiles;
         }
 
@@ -384,9 +436,10 @@ export class Stack {
         }
 
         let composeList = JSON.parse(res.stdout.toString());
+        const containerStates = await this.getProjectContainerStates(server, composeList);
 
         for (let composeStack of composeList) {
-            statusList.set(composeStack.Name, this.statusConvert(composeStack.Status));
+            statusList.set(composeStack.Name, this.resolveComposeStatus(composeStack, containerStates));
         }
 
         return statusList;
@@ -398,7 +451,9 @@ export class Stack {
      * @param status
      */
     static statusConvert(status : string) : number {
-        if (status.startsWith("created")) {
+        if (status.includes("paused") && !status.includes("running")) {
+            return PAUSED;
+        } else if (status.startsWith("created")) {
             return CREATED_STACK;
         } else if (status.includes("exited")) {
             // If one of the service is exited, we consider the stack is exited
@@ -411,13 +466,78 @@ export class Stack {
         }
     }
 
+    /**
+     * For projects that `docker compose ls` reports as partly exited while something
+     * is still running, fetch container states in ONE `docker ps` call so we can tell
+     * clean one-shot/init containers (exit 0) apart from real failures.
+     */
+    static async getProjectContainerStates(server : DockgeServer, composeList : { Name: string, Status: string }[]) : Promise<Map<string, { state: string, status: string }[]>> {
+        const map = new Map<string, { state: string, status: string }[]>();
+        const needed = composeList.some((c) => typeof c.Status === "string" && c.Status.includes("exited") && c.Status.includes("running"));
+        if (!needed) {
+            return map;
+        }
+        try {
+            const res = await spawnDocker(server, [ "ps", "-a", "--filter", "label=com.docker.compose.project", "--format", "{{json .}}" ], undefined, {
+                encoding: "utf-8",
+            });
+            for (const line of (res.stdout?.toString() || "").split("\n")) {
+                if (!line.trim()) {
+                    continue;
+                }
+                try {
+                    const c = JSON.parse(line);
+                    const labels : string = c.Labels || "";
+                    const m = labels.match(/(?:^|,)com\.docker\.compose\.project=([^,]*)/);
+                    if (!m) {
+                        continue;
+                    }
+                    const list = map.get(m[1]) || [];
+                    list.push({ state: String(c.State || "").toLowerCase(),
+                        status: String(c.Status || "") });
+                    map.set(m[1], list);
+                } catch (e) {
+                    // ignore bad line
+                }
+            }
+        } catch (e) {
+            log.debug("getProjectContainerStates", e instanceof Error ? e.message : String(e));
+        }
+        return map;
+    }
+
+    /**
+     * Like statusConvert, but a stack whose only exited containers finished with
+     * exit code 0 (init / migration / one-shot jobs) is shown as RUNNING.
+     */
+    static resolveComposeStatus(composeStack : { Name: string, Status: string }, containerStates : Map<string, { state: string, status: string }[]>) : number {
+        const status = this.statusConvert(composeStack.Status);
+        if (status !== EXITED || !composeStack.Status.includes("running")) {
+            return status;
+        }
+        const containers = containerStates.get(composeStack.Name);
+        if (!containers || containers.length === 0) {
+            return status;
+        }
+        let anyRunning = false;
+        for (const c of containers) {
+            if (c.state === "running") {
+                anyRunning = true;
+            } else if (c.state === "exited") {
+                const m = c.status.match(/Exited\s+\((\d+)\)/i);
+                if (!m || m[1] !== "0") {
+                    return EXITED;
+                }
+            }
+        }
+        return anyRunning ? RUNNING : EXITED;
+    }
+
     static async getStack(server: DockgeServer, stackName: string, skipFSOperations = false) : Promise<Stack> {
         // Reject names containing path separators or "..". Without this an
         // admin (whose requireStackAccess check is a no-op) could pass a name
         // like "../../etc" and have file operations escape the stacks dir.
-        if (!stackName.match(/^[a-z0-9_-]+$/)) {
-            throw new ValidationError("Stack name can only contain [a-z][0-9] _ - only");
-        }
+        Stack.validateExistingName(stackName);
 
         let dir = path.join(server.stacksDir, stackName);
 
@@ -638,6 +758,26 @@ export class Stack {
         let exitCode = await Terminal.exec(this.server, socket, terminalName, command.file, command.args, command.cwd || this.fullPath);
         if (exitCode !== 0) {
             throw new Error("Failed to restart, please check the terminal output for more information.");
+        }
+        return exitCode;
+    }
+
+    async pause(socket: DockgeSocket) : Promise<number> {
+        const terminalName = getComposeTerminalName(socket.endpoint, this.name);
+        const command = await buildDockerCommand(this.server, this.getComposeOptions("pause"), this.fullPath);
+        const exitCode = await Terminal.exec(this.server, socket, terminalName, command.file, command.args, command.cwd || this.fullPath);
+        if (exitCode !== 0) {
+            throw new Error("Failed to pause, please check the terminal output for more information.");
+        }
+        return exitCode;
+    }
+
+    async unpause(socket: DockgeSocket) : Promise<number> {
+        const terminalName = getComposeTerminalName(socket.endpoint, this.name);
+        const command = await buildDockerCommand(this.server, this.getComposeOptions("unpause"), this.fullPath);
+        const exitCode = await Terminal.exec(this.server, socket, terminalName, command.file, command.args, command.cwd || this.fullPath);
+        if (exitCode !== 0) {
+            throw new Error("Failed to unpause, please check the terminal output for more information.");
         }
         return exitCode;
     }

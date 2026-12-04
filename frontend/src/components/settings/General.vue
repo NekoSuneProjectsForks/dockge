@@ -80,6 +80,16 @@
                 </div>
             </div>
 
+            <div class="mb-4">
+                <label class="form-label" for="defaultComposeTemplate">
+                    {{ $t("defaultComposeTemplate", "Default compose template for new stacks") }}
+                </label>
+                <textarea id="defaultComposeTemplate" v-model="settings.defaultComposeTemplate" class="form-control font-monospace" rows="8" spellcheck="false" placeholder="services:&#10;  app:&#10;    image: nginx:latest&#10;    restart: unless-stopped"></textarea>
+                <div class="form-text">
+                    Pre-filled in the editor when you click "+ Compose". Leave empty for the built-in nginx example.
+                </div>
+            </div>
+
             <!-- Save Button -->
             <div>
                 <button class="btn btn-primary" type="submit">

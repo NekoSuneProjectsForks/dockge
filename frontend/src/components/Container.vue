@@ -370,6 +370,18 @@ export default defineComponent({
             });
         },
         parsePort(port) {
+            // Long syntax ports ({ target, published, host_ip, protocol }) are objects, not strings
+            if (port && typeof port === "object") {
+                const published = port.published ?? port.target;
+                port = [ port.host_ip, published, port.target ].filter((v) => v !== undefined && v !== null && v !== "").join(":")
+                    + (port.protocol ? `/${port.protocol}` : "");
+            } else if (typeof port === "number") {
+                port = String(port);
+            } else if (typeof port !== "string") {
+                return { url: "",
+                    display: "" };
+            }
+
             if (this.stack.endpoint) {
                 return parseDockerPort(port, this.stack.primaryHostname);
             } else {

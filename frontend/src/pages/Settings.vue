@@ -101,6 +101,9 @@ export default {
                 subMenus.docker = {
                     title: "Docker",
                 };
+                subMenus.registries = {
+                    title: "Registries",
+                };
             }
 
             if (!this.$root.isAdmin) {

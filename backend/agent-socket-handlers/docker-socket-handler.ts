@@ -87,6 +87,7 @@ import { getComposeTerminalName } from "../../common/util-common";
 import { Terminal } from "../terminal";
 import { getSystemSpecs } from "../system-specs";
 import { spawnDocker } from "../docker-cli";
+import { listRegistries, registryLogin, registryLogout } from "../registry";
 import {
     getEmulationStatus,
     getHostPlatform,
@@ -174,7 +175,10 @@ export class DockerSocketHandler extends AgentSocketHandler {
             }
         });
 
-        agentSocket.on("deleteStack", async (name : unknown, callback) => {
+        // deleteStack(name, [options { keepFiles }], callback)
+        agentSocket.on("deleteStack", async (name : unknown, optionsOrCallback : unknown, maybeCallback? : unknown) => {
+            const callback = typeof(optionsOrCallback) === "function" ? optionsOrCallback : maybeCallback;
+            const options = (typeof(optionsOrCallback) === "object" && optionsOrCallback !== null) ? optionsOrCallback as { keepFiles?: unknown } : {};
             try {
                 checkLogin(socket);
                 if (typeof(name) !== "string") {
@@ -184,7 +188,7 @@ export class DockerSocketHandler extends AgentSocketHandler {
                 const stack = await Stack.getStack(server, name);
 
                 try {
-                    await stack.delete(socket);
+                    await stack.delete(socket, options.keepFiles === true);
                 } catch (e) {
                     server.sendStackList();
                     throw e;
@@ -226,11 +230,17 @@ export class DockerSocketHandler extends AgentSocketHandler {
                 await fsAsync.mkdir(transferTmpDir(), { recursive: true });
                 const zipPath = path.join(transferTmpDir(), `${transferId}.zip`);
 
-                socket.emitAgent("transferProgress", { transferId, stage: "zip", percent: 0 });
+                socket.emitAgent("transferProgress", { transferId,
+                    stage: "zip",
+                    percent: 0 });
                 const size = await zipDirectory(stack.fullPath, zipPath, (percent) => {
-                    socket.emitAgent("transferProgress", { transferId, stage: "zip", percent });
+                    socket.emitAgent("transferProgress", { transferId,
+                        stage: "zip",
+                        percent });
                 });
-                socket.emitAgent("transferProgress", { transferId, stage: "zip", percent: 100 });
+                socket.emitAgent("transferProgress", { transferId,
+                    stage: "zip",
+                    percent: 100 });
 
                 const totalChunks = Math.max(1, Math.ceil(size / TRANSFER_CHUNK_SIZE));
                 activeTransfers.set(transferId, {
@@ -367,9 +377,12 @@ export class DockerSocketHandler extends AgentSocketHandler {
                 const percent = state.size > 0
                     ? Math.min(99, Math.floor((state.received / state.size) * 100))
                     : 0;
-                socket.emitAgent("transferProgress", { transferId, stage: "transfer", percent });
+                socket.emitAgent("transferProgress", { transferId,
+                    stage: "transfer",
+                    percent });
 
-                callbackResult({ ok: true, received: state.received }, callback);
+                callbackResult({ ok: true,
+                    received: state.received }, callback);
             } catch (e) {
                 callbackError(e, callback);
             }
@@ -403,12 +416,17 @@ export class DockerSocketHandler extends AgentSocketHandler {
                             processed += 1;
                             const total = zipfile.entryCount || 0;
                             const percent = total > 0 ? Math.min(99, Math.floor((processed / total) * 100)) : 0;
-                            socket.emitAgent("transferProgress", { transferId, stage: "unzip", percent });
+                            socket.emitAgent("transferProgress", { transferId,
+                                stage: "unzip",
+                                percent });
                         },
                     });
-                    socket.emitAgent("transferProgress", { transferId, stage: "unzip", percent: 100 });
+                    socket.emitAgent("transferProgress", { transferId,
+                        stage: "unzip",
+                        percent: 100 });
                 } catch (extractError) {
-                    await fsAsync.rm(targetDir, { recursive: true, force: true });
+                    await fsAsync.rm(targetDir, { recursive: true,
+                        force: true });
                     throw extractError;
                 } finally {
                     await fsAsync.rm(state.zipPath, { force: true });
@@ -418,7 +436,9 @@ export class DockerSocketHandler extends AgentSocketHandler {
                 server.sendStackList();
 
                 if (Boolean(deploy)) {
-                    socket.emitAgent("transferProgress", { transferId, stage: "deploy", percent: 0 });
+                    socket.emitAgent("transferProgress", { transferId,
+                        stage: "deploy",
+                        percent: 0 });
                     try {
                         const stack = await Stack.getStack(server, state.stackName);
                         await stack.deploy(socket);
@@ -426,13 +446,16 @@ export class DockerSocketHandler extends AgentSocketHandler {
                         stack.joinCombinedTerminal(socket);
                     } catch (deployError) {
                         // Roll back so a failed transfer leaves no duplicate.
-                        await fsAsync.rm(targetDir, { recursive: true, force: true });
+                        await fsAsync.rm(targetDir, { recursive: true,
+                            force: true });
                         server.sendStackList();
                         throw deployError;
                     }
                 }
 
-                socket.emitAgent("transferProgress", { transferId, stage: "done", percent: 100 });
+                socket.emitAgent("transferProgress", { transferId,
+                    stage: "done",
+                    percent: 100 });
                 callbackResult({
                     ok: true,
                     msg: "Stack imported.",
@@ -581,6 +604,44 @@ export class DockerSocketHandler extends AgentSocketHandler {
         });
 
         // updateStack
+        agentSocket.on("pauseStack", async (stackName : unknown, callback) => {
+            try {
+                checkLogin(socket);
+                if (typeof(stackName) !== "string") {
+                    throw new ValidationError("Stack name must be a string");
+                }
+                await requireStackAccess(socket, stackName, socket.endpoint);
+                const stack = await Stack.getStack(server, stackName);
+                await stack.pause(socket);
+                callbackResult({
+                    ok: true,
+                    msg: "Paused",
+                }, callback);
+                server.sendStackList();
+            } catch (e) {
+                callbackError(e, callback);
+            }
+        });
+
+        agentSocket.on("unpauseStack", async (stackName : unknown, callback) => {
+            try {
+                checkLogin(socket);
+                if (typeof(stackName) !== "string") {
+                    throw new ValidationError("Stack name must be a string");
+                }
+                await requireStackAccess(socket, stackName, socket.endpoint);
+                const stack = await Stack.getStack(server, stackName);
+                await stack.unpause(socket);
+                callbackResult({
+                    ok: true,
+                    msg: "Resumed",
+                }, callback);
+                server.sendStackList();
+            } catch (e) {
+                callbackError(e, callback);
+            }
+        });
+
         agentSocket.on("updateStack", async (stackName : unknown, callback) => {
             try {
                 checkLogin(socket);
@@ -897,6 +958,55 @@ export class DockerSocketHandler extends AgentSocketHandler {
                 callbackResult({
                     ok: true,
                     specs: await getSystemSpecs(),
+                }, callback);
+            } catch (e) {
+                callbackError(e, callback);
+            }
+        });
+
+        // ---- Private registries (docker login) ----
+
+        agentSocket.on("registryList", async (callback) => {
+            try {
+                checkLogin(socket);
+                await requireAdmin(socket);
+                callbackResult({
+                    ok: true,
+                    ...(await listRegistries(server)),
+                }, callback);
+            } catch (e) {
+                callbackError(e, callback);
+            }
+        });
+
+        agentSocket.on("registryLogin", async (data : unknown, callback) => {
+            try {
+                checkLogin(socket);
+                await requireAdmin(socket);
+                if (typeof(data) !== "object" || data === null) {
+                    throw new ValidationError("Invalid request");
+                }
+                const d = data as Record<string, unknown>;
+                const output = await registryLogin(server, String(d.server || "").trim(), String(d.username || "").trim(), String(d.password || ""));
+                callbackResult({
+                    ok: true,
+                    msg: output || "Login Succeeded",
+                    ...(await listRegistries(server)),
+                }, callback);
+            } catch (e) {
+                callbackError(e, callback);
+            }
+        });
+
+        agentSocket.on("registryLogout", async (registry : unknown, callback) => {
+            try {
+                checkLogin(socket);
+                await requireAdmin(socket);
+                const output = await registryLogout(server, typeof(registry) === "string" ? registry.trim() : "");
+                callbackResult({
+                    ok: true,
+                    msg: output || "Logged out",
+                    ...(await listRegistries(server)),
                 }, callback);
             } catch (e) {
                 callbackError(e, callback);

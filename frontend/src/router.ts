@@ -22,6 +22,7 @@ import About from "./components/settings/About.vue";
 const UsersAdmin = () => import("./components/settings/UsersAdmin.vue");
 const OAuthAdmin = () => import("./components/settings/OAuthAdmin.vue");
 const DockerAdmin = () => import("./components/settings/DockerAdmin.vue");
+const Registries = () => import("./components/settings/Registries.vue");
 
 const routes = [
     {
@@ -124,6 +125,10 @@ const routes = [
                             {
                                 path: "docker",
                                 component: DockerAdmin,
+                            },
+                            {
+                                path: "registries",
+                                component: Registries,
                             },
                         ]
                     },
