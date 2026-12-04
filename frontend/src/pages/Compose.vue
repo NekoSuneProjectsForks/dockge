@@ -466,6 +466,7 @@ export default {
             submitted: false,
             showDeleteDialog: false,
             keepStackFiles: false,
+            isUnmounted: false,
             yamlCopied: false,
             editorFullscreen: false,
             showTransferDialog: false,
@@ -727,6 +728,7 @@ export default {
         this.requestServiceStatus();
     },
     unmounted() {
+        this.isUnmounted = true;
         window.removeEventListener("keydown", this.onEditorKeydown);
         if (this.editorFullscreen) {
             document.body.style.overflow = "";
@@ -834,9 +836,10 @@ export default {
             this.$refs.progressTerminal?.bind(this.endpoint, this.terminalName);
         },
 
-        loadStack() {
+        loadStack(attempt = 0) {
             this.processing = true;
-            this.$root.emitAgent(this.endpoint, "getStack", this.stack.name, (res) => {
+            const stackName = this.stack.name;
+            this.$root.emitAgent(this.endpoint, "getStack", stackName, (res) => {
                 if (res.ok) {
                     this.stack = res.stack;
                     this.yamlCodeChange();
@@ -844,7 +847,18 @@ export default {
                     this.processing = false;
                     this.bindTerminal();
                 } else {
-                    this.$root.toastRes(res);
+                    // Don't leave every button disabled after one failed load
+                    // (e.g. node reconnecting). Retry a few times, then give up.
+                    this.processing = false;
+                    if (attempt < 3 && !this.isUnmounted && this.stack.name === stackName) {
+                        setTimeout(() => {
+                            if (!this.isUnmounted && this.stack.name === stackName) {
+                                this.loadStack(attempt + 1);
+                            }
+                        }, 3000);
+                    } else {
+                        this.$root.toastRes(res);
+                    }
                 }
             });
         },

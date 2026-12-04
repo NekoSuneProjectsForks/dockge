@@ -34,8 +34,15 @@ export class AgentProxySocketHandler extends SocketHandler {
                     await socket.instanceManager.emitToEndpoint(endpoint, eventName, ...args);
                 }
             } catch (e) {
-                if (e instanceof Error) {
-                    log.warn("agent", e.message);
+                const msg = e instanceof Error ? e.message : String(e);
+                log.warn("agent", msg);
+                // Always answer the browser, otherwise its button stays "processing" forever.
+                const callback = args[args.length - 1];
+                if (typeof(callback) === "function") {
+                    callback({
+                        ok: false,
+                        msg: `Node not reachable: ${msg}`,
+                    });
                 }
             }
         });

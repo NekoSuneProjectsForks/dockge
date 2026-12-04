@@ -88,7 +88,7 @@ import { buildAppInstall } from "../app-catalog";
 import { getComposeTerminalName } from "../../common/util-common";
 import { Terminal } from "../terminal";
 import { getSystemSpecs } from "../system-specs";
-import { spawnDocker } from "../docker-cli";
+import { runDocker, spawnDocker } from "../docker-cli";
 import { listRegistries, registryLogin, registryLogout } from "../registry";
 import { archiveFormat, createStackArchive, extractTarGz, removeTransferDir, restartStack, restoreStackData } from "../stack-transfer";
 import {
@@ -620,6 +620,8 @@ export class DockerSocketHandler extends AgentSocketHandler {
 
                 const stack = await Stack.getStack(server, stackName);
                 await stack.restart(socket);
+                // logs -f exits when containers restart; reattach the log view once the old one is gone
+                setTimeout(() => stack.joinCombinedTerminal(socket).catch(() => {}), 2000);
                 callbackResult({
                     ok: true,
                     msg: "Restarted",
@@ -660,6 +662,8 @@ export class DockerSocketHandler extends AgentSocketHandler {
                 await requireStackAccess(socket, stackName, socket.endpoint);
                 const stack = await Stack.getStack(server, stackName);
                 await stack.unpause(socket);
+                // logs -f exits when containers restart; reattach the log view once the old one is gone
+                setTimeout(() => stack.joinCombinedTerminal(socket).catch(() => {}), 2000);
                 callbackResult({
                     ok: true,
                     msg: "Resumed",
@@ -681,6 +685,8 @@ export class DockerSocketHandler extends AgentSocketHandler {
 
                 const stack = await Stack.getStack(server, stackName);
                 await stack.update(socket);
+                // logs -f exits when containers restart; reattach the log view once the old one is gone
+                setTimeout(() => stack.joinCombinedTerminal(socket).catch(() => {}), 2000);
                 callbackResult({
                     ok: true,
                     msg: "Updated",
@@ -708,6 +714,7 @@ export class DockerSocketHandler extends AgentSocketHandler {
 
                 const stack = await Stack.getStack(server, stackName);
                 await stack.serviceAction(socket, serviceName, action as "start" | "stop" | "restart" | "kill");
+                setTimeout(() => stack.joinCombinedTerminal(socket).catch(() => {}), 2000);
                 server.sendStackList();
 
                 callbackResult({
@@ -721,6 +728,7 @@ export class DockerSocketHandler extends AgentSocketHandler {
 
         agentSocket.on("updateAllStacks", async (requestData : unknown, callback) => {
             const endpointKey = socket.endpoint || "";
+            let lockAcquired = false;
             try {
                 checkLogin(socket);
                 await requireAdmin(socket);
@@ -737,6 +745,7 @@ export class DockerSocketHandler extends AgentSocketHandler {
                 }
 
                 DockerSocketHandler.runningBulkUpdateEndpoints.add(endpointKey);
+                lockAcquired = true;
 
                 const stackList = await Stack.getStackList(server, true);
                 const managedStacks = Array.from(stackList.values()).filter((stack) => stack.isEligibleForBulkUpdate);
@@ -864,23 +873,28 @@ export class DockerSocketHandler extends AgentSocketHandler {
                 socket.emitAgent("updateAllStacksProgress", finalResult);
                 callbackResult(finalResult, callback);
             } catch (e) {
-                socket.emitAgent("updateAllStacksProgress", {
-                    ok: false,
-                    running: false,
-                    total: 0,
-                    processed: 0,
-                    updated: 0,
-                    failed: 0,
-                    updatesFound: 0,
-                    restarted: 0,
-                    currentStackName: "",
-                    results: [],
-                    msg: e instanceof Error ? e.message : "Update All failed.",
-                    finishedAt: Date.now(),
-                });
+                if (lockAcquired) {
+                    socket.emitAgent("updateAllStacksProgress", {
+                        ok: false,
+                        running: false,
+                        total: 0,
+                        processed: 0,
+                        updated: 0,
+                        failed: 0,
+                        updatesFound: 0,
+                        restarted: 0,
+                        currentStackName: "",
+                        results: [],
+                        msg: e instanceof Error ? e.message : "Update All failed.",
+                        finishedAt: Date.now(),
+                    });
+                }
                 callbackError(e, callback);
             } finally {
-                DockerSocketHandler.runningBulkUpdateEndpoints.delete(endpointKey);
+                // Only release the lock if this call took it (a rejected second click must not)
+                if (lockAcquired) {
+                    DockerSocketHandler.runningBulkUpdateEndpoints.delete(endpointKey);
+                }
             }
         });
 
@@ -1184,6 +1198,7 @@ export class DockerSocketHandler extends AgentSocketHandler {
                 await requireAdmin(socket);
                 await spawnDocker(server, [ "image", "prune", "-a", "-f" ], undefined, {
                     encoding: "utf-8",
+                    timeout: 15 * 60 * 1000,
                 });
                 callbackResult({
                     ok: true,
@@ -1246,6 +1261,7 @@ export class DockerSocketHandler extends AgentSocketHandler {
                 }
                 await spawnDocker(server, [ action, containerID ], undefined, {
                     encoding: "utf-8",
+                    timeout: 5 * 60 * 1000,
                 });
                 callbackResult({
                     ok: true,
@@ -1392,8 +1408,17 @@ export class DockerSocketHandler extends AgentSocketHandler {
                 // List entries including hidden files and broken symlinks.
                 // `-e` alone skips dangling symlinks, so also check `-L`.
                 const script = "target=\"$1\"; if [ ! -d \"$target\" ]; then echo \"__DOCKGE_NOT_DIR__\"; exit 12; fi; cd \"$target\" || exit 13; for entry in .* *; do if [ \"$entry\" = \".\" ] || [ \"$entry\" = \"..\" ]; then continue; fi; if [ ! -e \"$entry\" ] && [ ! -L \"$entry\" ]; then continue; fi; if [ -d \"$entry\" ]; then type=\"dir\"; else type=\"file\"; fi; printf \"%s\\t%s\\n\" \"$type\" \"$entry\"; done";
-                const res = await this.execContainerShell(server, containerName, script, [ normalizedPath ]);
-                const stdout = res.stdout?.toString("utf-8") || "";
+                let stdout = "";
+                try {
+                    const res = await this.execContainerShell(server, containerName, script, [ normalizedPath ]);
+                    stdout = res.stdout?.toString("utf-8") || "";
+                } catch (e) {
+                    const out = (e as { stdout?: Buffer }).stdout?.toString("utf-8") || "";
+                    if (!out.includes("__DOCKGE_NOT_DIR__")) {
+                        throw e;
+                    }
+                    stdout = out;
+                }
 
                 if (stdout.includes("__DOCKGE_NOT_DIR__")) {
                     throw new ValidationError("Directory not found in container");
@@ -1596,34 +1621,37 @@ export class DockerSocketHandler extends AgentSocketHandler {
         let lastError: unknown;
 
         for (const shell of shells) {
+            const args = [
+                "exec",
+                ...(options.interactive ? [ "-i" ] : []),
+                containerName,
+                shell,
+                // Use "-c" (not "-lc"): a login shell can be unsupported by
+                // busybox sh and may print profile/MOTD banners that corrupt
+                // the command output, breaking the file listing.
+                "-c",
+                script,
+                "dockge",
+                ...scriptArgs,
+            ];
             try {
-                const args = [
-                    "exec",
-                    ...(options.interactive ? [ "-i" ] : []),
-                    containerName,
-                    shell,
-                    // Use "-c" (not "-lc"): a login shell can be unsupported by
-                    // busybox sh and may print profile/MOTD banners that corrupt
-                    // the command output, breaking the file listing.
-                    "-c",
-                    script,
-                    "dockge",
-                    ...scriptArgs,
-                ];
-                const child = await spawnDocker(server, args);
-
-                if (options.stdin) {
-                    const childProcess = child as typeof child & {
-                        stdin?: {
-                            end: (input?: Buffer) => void,
-                        },
-                    };
-                    childProcess.stdin?.end(options.stdin);
-                }
-
-                return await child;
+                // runDocker captures stdout/stderr as Buffers and feeds stdin while the
+                // process runs (the old code only wrote stdin after the process had
+                // exited, so uploads/edits hung and reads came back empty).
+                return await runDocker(server, args, {
+                    input: options.stdin,
+                    timeout: 10 * 60 * 1000,
+                    maxBuffer: 512 * 1024 * 1024,
+                });
             } catch (e) {
                 lastError = e;
+                const err = e as { code?: number, stderr?: Buffer };
+                const stderr = err.stderr?.toString("utf-8") || "";
+                // Only try the next shell when this one doesn't exist in the image.
+                const shellMissing = err.code === 126 || err.code === 127 || /executable file not found|no such file or directory.*\b(sh|bash)\b|OCI runtime exec failed/i.test(stderr);
+                if (!shellMissing) {
+                    break;
+                }
             }
         }
 

@@ -115,6 +115,26 @@ export class Stack {
     }
 
     /**
+     * `docker compose ps --format json` prints one JSON object per line on Compose
+     * >= 2.21, but a single JSON array on older versions. Return one JSON string per
+     * container either way, so callers can keep doing JSON.parse(line).
+     */
+    static jsonLines(output : string | undefined) : string[] {
+        const text = (output || "").trim();
+        if (text.startsWith("[")) {
+            try {
+                const arr = JSON.parse(text);
+                if (Array.isArray(arr)) {
+                    return arr.map((item) => JSON.stringify(item));
+                }
+            } catch (e) {
+                // fall through to line mode
+            }
+        }
+        return text.split("\n");
+    }
+
+    /**
      * Get the status of the stack from `docker compose ps --format json`
      */
     async ps() : Promise<object> {
@@ -349,7 +369,14 @@ export class Stack {
 
         // Use cached stack list?
         if (useCacheForManaged && this.managedStackList.size > 0) {
-            stackList = this.managedStackList;
+            // Copy, so stacks not managed by Dockge don't pile up in the cache, and reset
+            // statuses: a stack that was `down`ed is no longer in `compose ls` and would
+            // otherwise keep showing its last status forever.
+            stackList = new Map();
+            for (const [ name, cached ] of this.managedStackList) {
+                cached._status = CREATED_FILE;
+                stackList.set(name, cached);
+            }
         } else {
             stackList = new Map<string, Stack>();
 
@@ -842,6 +869,7 @@ export class Stack {
         try {
             await spawnDocker(this.server, [ "image", "prune", "-f" ], undefined, {
                 encoding: "utf-8",
+                timeout: 15 * 60 * 1000,
             });
         } catch (e) {
             log.warn("pruneDanglingImages", `Failed to prune dangling images: ${e instanceof Error ? e.message : "unknown error"}`);
@@ -852,6 +880,7 @@ export class Stack {
         await this.preparePlatform();
         const pullRes = await spawnDocker(this.server, this.getComposeOptions("pull"), this.fullPath, {
             encoding: "utf-8",
+            timeout: 60 * 60 * 1000,
         });
 
         const pullOutput = `${pullRes.stdout?.toString() || ""}\n${pullRes.stderr?.toString() || ""}`.trim();
@@ -868,6 +897,7 @@ export class Stack {
             if (canRestart) {
                 await spawnDocker(this.server, this.getComposeOptions("up", "-d", "--remove-orphans"), this.fullPath, {
                     encoding: "utf-8",
+                    timeout: 30 * 60 * 1000,
                 });
                 restarted = true;
 
@@ -979,12 +1009,20 @@ export class Stack {
                 return statusList;
             }
 
-            let lines = res.stdout?.toString().split("\n");
+            let lines = Stack.jsonLines(res.stdout?.toString());
 
             for (let line of lines) {
                 try {
                     let obj = JSON.parse(line);
-                    let ports = (obj.Ports as string).split(/,\s*/).filter((s) => {
+                    let portText : string = typeof obj.Ports === "string" ? obj.Ports : "";
+                    // Older Compose versions only give structured Publishers
+                    if (!portText && Array.isArray(obj.Publishers)) {
+                        portText = obj.Publishers
+                            .filter((p : { PublishedPort?: number }) => p.PublishedPort)
+                            .map((p : { URL?: string, PublishedPort: number, TargetPort: number, Protocol?: string }) => `${p.URL || "0.0.0.0"}:${p.PublishedPort}->${p.TargetPort}/${p.Protocol || "tcp"}`)
+                            .join(", ");
+                    }
+                    let ports = portText.split(/,\s*/).filter((s) => {
                         return s.indexOf("->") >= 0;
                     });
                     if (obj.Health === "") {
@@ -1031,7 +1069,7 @@ export class Stack {
             }
 
             const nameToService = new Map<string, string>();
-            for (const line of psRes.stdout.toString().split("\n")) {
+            for (const line of Stack.jsonLines(psRes.stdout.toString())) {
                 if (!line.trim()) {
                     continue;
                 }
@@ -1162,7 +1200,7 @@ export class Stack {
                 return containers;
             }
 
-            for (const line of res.stdout.toString().split("\n")) {
+            for (const line of Stack.jsonLines(res.stdout.toString())) {
                 if (!line.trim()) {
                     continue;
                 }

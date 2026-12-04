@@ -8,6 +8,10 @@ import { AgentSocket } from "../../../common/agent-socket";
 let socket : Socket;
 
 let terminalMap : Map<string, Terminal> = new Map();
+
+// Callbacks waiting for a server answer. If the connection drops they would never
+// fire and the page would stay "processing" forever, so we fail them on disconnect.
+const pendingCallbacks : Set<(res: unknown) => void> = new Set();
 let terminalListenerMap : Map<string, Set<{ onWrite?: (data: string) => void, onExit?: (exitCode: number) => void }>> = new Map();
 
 export default defineComponent({
@@ -230,6 +234,9 @@ export default defineComponent({
 
             socket.on("disconnect", () => {
                 console.log("disconnect");
+                for (const fail of Array.from(pendingCallbacks)) {
+                    fail(undefined);
+                }
                 this.socketIO.connectionErrorMsg = `${this.$t("Lost connection to the socket server. Reconnecting...")}`;
                 this.socketIO.connected = false;
             });
@@ -363,6 +370,29 @@ export default defineComponent({
         },
 
         emitAgent(endpoint : string, eventName : string, ...args : unknown[]) {
+            const last = args[args.length - 1];
+            if (typeof last === "function") {
+                const callback = last as (...res: unknown[]) => void;
+                let done = false;
+                const fail = () => {
+                    if (!done) {
+                        done = true;
+                        pendingCallbacks.delete(fail);
+                        callback({
+                            ok: false,
+                            msg: "Lost connection to Dockge before the request finished. It may still be running - check again in a moment.",
+                        });
+                    }
+                };
+                pendingCallbacks.add(fail);
+                args[args.length - 1] = (...res: unknown[]) => {
+                    if (!done) {
+                        done = true;
+                        pendingCallbacks.delete(fail);
+                        callback(...res);
+                    }
+                };
+            }
             this.getSocket().emit("agent", endpoint, eventName, ...args);
         },
 

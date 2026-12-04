@@ -61,10 +61,10 @@ export class MainSocketHandler extends SocketHandler {
                 });
 
             } catch (e) {
-                if (e instanceof Error) {
+                if (typeof(callback) === "function") {
                     callback({
                         ok: false,
-                        msg: e.message,
+                        msg: e instanceof Error ? e.message : String(e),
                     });
                 }
             }
@@ -247,10 +247,10 @@ export class MainSocketHandler extends SocketHandler {
                 });
 
             } catch (e) {
-                if (e instanceof Error) {
+                if (typeof(callback) === "function") {
                     callback({
                         ok: false,
-                        msg: e.message,
+                        msg: e instanceof Error ? e.message : String(e),
                     });
                 }
             }
@@ -285,10 +285,10 @@ export class MainSocketHandler extends SocketHandler {
                 });
 
             } catch (e) {
-                if (e instanceof Error) {
+                if (typeof(callback) === "function") {
                     callback({
                         ok: false,
-                        msg: e.message,
+                        msg: e instanceof Error ? e.message : String(e),
                     });
                 }
             }
@@ -329,10 +329,10 @@ export class MainSocketHandler extends SocketHandler {
                 server.sendInfo(socket);
 
             } catch (e) {
-                if (e instanceof Error) {
+                if (typeof(callback) === "function") {
                     callback({
                         ok: false,
-                        msg: e.message,
+                        msg: e instanceof Error ? e.message : String(e),
                     });
                 }
             }

@@ -434,9 +434,14 @@ export class DockgeServer {
             // Run every 10 seconds
             Cron("*/10 * * * * *", {
                 protect: true,  // Enabled over-run protection.
-            }, () => {
-                //log.debug("server", "Cron job running");
-                this.sendStackList(true);
+            }, async () => {
+                // Return the promise so `protect` really skips a run while the previous
+                // one is still waiting on docker (prevents piled-up docker processes).
+                try {
+                    await this.sendStackList(true);
+                } catch (e) {
+                    log.warn("server", "Stack list refresh failed: " + (e instanceof Error ? e.message : e));
+                }
             });
 
             checkVersion.startInterval();

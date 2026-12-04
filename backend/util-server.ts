@@ -61,21 +61,28 @@ export function callbackError(error : unknown, callback : unknown) {
         return;
     }
 
-    if (error instanceof Error) {
-        callback({
-            ok: false,
-            msg: error.message,
-            msgi18n: true,
-        });
-    } else if (error instanceof ValidationError) {
+    // ValidationError extends Error, so check it first
+    if (error instanceof ValidationError) {
         callback({
             ok: false,
             type: ERROR_TYPE_VALIDATION,
             msg: error.message,
             msgi18n: true,
         });
+    } else if (error instanceof Error) {
+        callback({
+            ok: false,
+            msg: error.message,
+            msgi18n: true,
+        });
     } else {
+        // Strings / other values (e.g. a rejected promise with a message string).
+        // Always answer, otherwise the UI stays in "processing" forever.
         log.debug("console", "Unknown error: " + error);
+        callback({
+            ok: false,
+            msg: typeof(error) === "string" ? error : "Unknown error",
+        });
     }
 }
 

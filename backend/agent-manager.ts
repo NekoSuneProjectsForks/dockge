@@ -202,6 +202,8 @@ export class AgentManager {
 
         client.on("disconnect", () => {
             log.info("agent-manager", "Disconnected from the socket server: " + endpoint);
+            // Must log in again after reconnecting before requests are forwarded.
+            this.agentLoggedInList[endpoint] = false;
             this.socket.emit("agentStatus", {
                 endpoint: endpoint,
                 status: "offline",
@@ -270,12 +272,11 @@ export class AgentManager {
         }
 
         if (!client.connected || !this.agentLoggedInList[endpoint]) {
-            // Maybe the request is too quick, the socket is not connected yet, check firstConnectTime
-            // If it is within 10 seconds, we should apply retry logic here
-            let diff = dayjs().diff(this.firstConnectTime, "second");
-            log.debug("agent-manager", endpoint + ": diff: " + diff);
+            // The node may be (re)connecting - right after startup or after a short
+            // network blip. Wait up to 10 seconds from now for it to be ready.
+            const deadline = Date.now() + 10_000;
             let ok = false;
-            while (diff < 10) {
+            while (Date.now() < deadline) {
                 if (client.connected && this.agentLoggedInList[endpoint]) {
                     log.debug("agent-manager", `${endpoint}: Connected & Logged in`);
                     ok = true;
@@ -283,13 +284,37 @@ export class AgentManager {
                 }
                 log.debug("agent-manager", endpoint + ": not ready yet, retrying in 1 second...");
                 await sleep(1000);
-                diff = dayjs().diff(this.firstConnectTime, "second");
             }
 
             if (!ok) {
                 log.error("agent-manager", `${endpoint}: Socket client not connected`);
                 throw new Error("Socket client not connected for endpoint: " + endpoint);
             }
+        }
+
+        // If the node disconnects before answering, fail the request instead of
+        // leaving the browser waiting forever.
+        const last = args[args.length - 1];
+        if (typeof(last) === "function") {
+            const callback = last as (res: unknown) => void;
+            let answered = false;
+            const onDisconnect = () => {
+                if (!answered) {
+                    answered = true;
+                    callback({
+                        ok: false,
+                        msg: `Lost connection to node ${endpoint} before it answered. The operation may still be running there - check the stack again in a moment.`,
+                    });
+                }
+            };
+            client.once("disconnect", onDisconnect);
+            args[args.length - 1] = (...res: unknown[]) => {
+                client.off("disconnect", onDisconnect);
+                if (!answered) {
+                    answered = true;
+                    (callback as (...r: unknown[]) => void)(...res);
+                }
+            };
         }
 
         client.emit("agent", endpoint, eventName, ...args);
