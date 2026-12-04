@@ -24,6 +24,8 @@ interface TransferState {
     received?: number;
     writeStream?: ReturnType<typeof createWriteStream>;
     createdAt: number;
+    /** export: the source stack was running and was stopped for a consistent copy */
+    wasRunning?: boolean;
 }
 
 // Active transfers keyed by a client-generated transfer id. Per-node (each
@@ -88,6 +90,7 @@ import { Terminal } from "../terminal";
 import { getSystemSpecs } from "../system-specs";
 import { spawnDocker } from "../docker-cli";
 import { listRegistries, registryLogin, registryLogout } from "../registry";
+import { archiveFormat, createStackArchive, extractTarGz, removeTransferDir, restartStack, restoreStackData } from "../stack-transfer";
 import {
     getEmulationStatus,
     getHostPlatform,
@@ -228,19 +231,15 @@ export class DockerSocketHandler extends AgentSocketHandler {
 
                 reapStaleTransfers();
                 await fsAsync.mkdir(transferTmpDir(), { recursive: true });
-                const zipPath = path.join(transferTmpDir(), `${transferId}.zip`);
+                const zipPath = path.join(transferTmpDir(), `${transferId}.tar.gz`);
 
-                socket.emitAgent("transferProgress", { transferId,
-                    stage: "zip",
-                    percent: 0 });
-                const size = await zipDirectory(stack.fullPath, zipPath, (percent) => {
+                // Stops the stack for a consistent copy, dumps named volumes and bind
+                // mounts outside the stack folder, then packs it all (ownership kept).
+                const { size, wasRunning, manifest } = await createStackArchive(server, stack, zipPath, (stage, percent) => {
                     socket.emitAgent("transferProgress", { transferId,
-                        stage: "zip",
+                        stage,
                         percent });
                 });
-                socket.emitAgent("transferProgress", { transferId,
-                    stage: "zip",
-                    percent: 100 });
 
                 const totalChunks = Math.max(1, Math.ceil(size / TRANSFER_CHUNK_SIZE));
                 activeTransfers.set(transferId, {
@@ -248,6 +247,7 @@ export class DockerSocketHandler extends AgentSocketHandler {
                     zipPath,
                     stackName,
                     size,
+                    wasRunning,
                     createdAt: Date.now(),
                 });
 
@@ -257,6 +257,10 @@ export class DockerSocketHandler extends AgentSocketHandler {
                     size,
                     totalChunks,
                     chunkSize: TRANSFER_CHUNK_SIZE,
+                    format: "tar.gz",
+                    volumes: manifest.volumes.length,
+                    externalMounts: manifest.external.length,
+                    skipped: manifest.skipped,
                 }, callback);
             } catch (e) {
                 callbackError(e, callback);
@@ -293,7 +297,11 @@ export class DockerSocketHandler extends AgentSocketHandler {
         });
 
         // Source: delete the temp zip once the transfer is done (or aborted).
-        agentSocket.on("transferExportEnd", async (transferId : unknown, callback) => {
+        // transferExportEnd(transferId, [success], callback). On failure the source
+        // stack is started again if it was running before the transfer.
+        agentSocket.on("transferExportEnd", async (transferId : unknown, successOrCallback : unknown, maybeCallback? : unknown) => {
+            const callback = typeof(successOrCallback) === "function" ? successOrCallback : maybeCallback;
+            const success = successOrCallback === true;
             try {
                 checkLogin(socket);
                 if (typeof(transferId) !== "string") {
@@ -303,6 +311,15 @@ export class DockerSocketHandler extends AgentSocketHandler {
                 if (state) {
                     await fsAsync.rm(state.zipPath, { force: true });
                     activeTransfers.delete(transferId);
+                    if (!success && state.wasRunning) {
+                        try {
+                            const stack = await Stack.getStack(server, state.stackName);
+                            await restartStack(server, stack);
+                            server.sendStackList();
+                        } catch (e) {
+                            // stack may already be gone
+                        }
+                    }
                 }
                 callbackResult({ ok: true }, callback);
             } catch (e) {
@@ -334,7 +351,7 @@ export class DockerSocketHandler extends AgentSocketHandler {
 
                 reapStaleTransfers();
                 await fsAsync.mkdir(transferTmpDir(), { recursive: true });
-                const zipPath = path.join(transferTmpDir(), `${transferId}.zip`);
+                const zipPath = path.join(transferTmpDir(), `${transferId}.archive`);
 
                 activeTransfers.set(transferId, {
                     type: "import",
@@ -406,25 +423,35 @@ export class DockerSocketHandler extends AgentSocketHandler {
 
                 const targetDir = path.resolve(path.join(server.stacksDir, state.stackName));
 
+                let notes : string[] = [];
                 try {
-                    // extract-zip streams entries and rejects path-traversal
-                    // ("zip slip") entries, so extraction stays inside targetDir.
-                    let processed = 0;
-                    await extract(state.zipPath, {
-                        dir: targetDir,
-                        onEntry: (entry, zipfile) => {
-                            processed += 1;
-                            const total = zipfile.entryCount || 0;
-                            const percent = total > 0 ? Math.min(99, Math.floor((processed / total) * 100)) : 0;
-                            socket.emitAgent("transferProgress", { transferId,
-                                stage: "unzip",
-                                percent });
-                        },
-                    });
-                    socket.emitAgent("transferProgress", { transferId,
-                        stage: "unzip",
-                        percent: 100 });
+                    const emit = (stage : string, percent : number) => socket.emitAgent("transferProgress", { transferId,
+                        stage,
+                        percent });
+                    const format = await archiveFormat(state.zipPath);
+
+                    if (format === "tar.gz") {
+                        await extractTarGz(state.zipPath, targetDir, emit);
+                        // Named volumes + bind mounts outside the stack folder
+                        notes = await restoreStackData(server, targetDir, emit);
+                    } else if (format === "zip") {
+                        // Archive from an older Dockge node (stack folder only).
+                        // extract-zip rejects path-traversal ("zip slip") entries.
+                        let processed = 0;
+                        await extract(state.zipPath, {
+                            dir: targetDir,
+                            onEntry: (entry, zipfile) => {
+                                processed += 1;
+                                const total = zipfile.entryCount || 0;
+                                emit("unzip", total > 0 ? Math.min(99, Math.floor((processed / total) * 100)) : 0);
+                            },
+                        });
+                        emit("unzip", 100);
+                    } else {
+                        throw new Error("Unknown transfer archive format");
+                    }
                 } catch (extractError) {
+                    await removeTransferDir(server, targetDir).catch(() => {});
                     await fsAsync.rm(targetDir, { recursive: true,
                         force: true });
                     throw extractError;
@@ -460,6 +487,7 @@ export class DockerSocketHandler extends AgentSocketHandler {
                     ok: true,
                     msg: "Stack imported.",
                     stackName: state.stackName,
+                    notes,
                 }, callback);
             } catch (e) {
                 callbackError(e, callback);

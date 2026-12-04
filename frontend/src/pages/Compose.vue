@@ -327,7 +327,7 @@
 
             <!-- Transfer Dialog -->
             <BModal v-model="showTransferDialog" :cancelTitle="$t('cancel')" :okTitle="$t('transferStack', 'Transfer')" okVariant="primary" :okDisabled="transferTarget === null || transferring" @ok.prevent="confirmTransfer">
-                <p>{{ $t("transferStackMsg", "Zip this stack, send it to another node, unzip and deploy it there. The stack will be moved (stopped and removed from this node after a successful deploy on the target).") }}</p>
+                <p>{{ $t("transferStackMsg", "Copy this stack to another node and deploy it there: the stack folder, its named volumes and bind-mounted folders outside the stack folder, with file ownership and permissions kept. The stack is stopped during the copy, and removed from this node after a successful deploy on the target (named volumes stay on this node until you remove them).") }}</p>
 
                 <label class="form-label">{{ $t("targetNode", "Target Node") }}</label>
                 <select v-model="transferTarget" class="form-select">
@@ -513,9 +513,12 @@ export default {
 
         transferStageLabel() {
             const labels = {
-                zip: this.$t("transferStageZip", "Zipping on source node..."),
+                stop: this.$t("transferStageStop", "Stopping stack on source node for a consistent copy..."),
+                volumes: this.$t("transferStageVolumes", "Copying volumes and outside folders on source node..."),
+                zip: this.$t("transferStageZip", "Packing on source node..."),
                 transfer: this.$t("transferStageTransfer", "Transferring..."),
-                unzip: this.$t("transferStageUnzip", "Unzipping on target node..."),
+                unzip: this.$t("transferStageUnzip", "Unpacking on target node..."),
+                restore: this.$t("transferStageRestore", "Restoring volumes and outside folders on target node..."),
                 deploy: this.$t("transferStageDeploy", "Deploying on target node..."),
                 done: this.$t("transferStageDone", "Finishing up..."),
             };
@@ -1092,8 +1095,8 @@ export default {
                     throw end;
                 }
 
-                // 5. Clean up the source temp zip.
-                await this.emitAgentAsync(source, "transferExportEnd", transferId);
+                // 5. Clean up the source temp archive (success: don't restart the source).
+                await this.emitAgentAsync(source, "transferExportEnd", transferId, true);
 
                 // 6. Move: remove the stack from the source node.
                 const del = await this.emitAgentAsync(source, "deleteStack", stackName);
@@ -1107,12 +1110,18 @@ export default {
                     this.$root.toastSuccess(this.$t("transferDone", "Stack transferred successfully."));
                 }
 
+                // Things that were skipped or left alone (existing data on target, system paths...)
+                const notes = [ ...(end.notes || []) ];
+                if (notes.length > 0) {
+                    this.$root.toastError(notes.join("\n"));
+                }
+
                 this.submitted = true;
                 this.$router.push(target ? `/compose/${stackName}/${target}` : `/compose/${stackName}`);
             } catch (err) {
                 this.transferring = false;
-                // Best-effort cleanup of the source temp zip so it isn't orphaned.
-                this.emitAgentAsync(source, "transferExportEnd", transferId).catch(() => {});
+                // Best-effort cleanup of the source temp archive; restarts the source stack if it was stopped.
+                this.emitAgentAsync(source, "transferExportEnd", transferId, false).catch(() => {});
                 this.$root.toastRes(err && err.msg ? err : { ok: false,
                     msg: this.$t("transferFailed", "Transfer failed.") });
             }
