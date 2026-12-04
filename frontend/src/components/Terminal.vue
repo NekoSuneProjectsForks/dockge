@@ -1,5 +1,9 @@
 <template>
-    <div class="shadow-box">
+    <div class="shadow-box" :class="{ 'terminal-filterable': filterable }">
+        <div v-if="filterable" class="terminal-filter">
+            <input v-model="filterQuery" type="search" class="form-control form-control-sm" :placeholder="$t('filterLogs', 'Filter logs...')">
+            <span v-if="filterQuery" class="text-muted small ms-2 text-nowrap">{{ filterMatchCount }} matching lines</span>
+        </div>
         <div v-pre ref="terminal" class="main-terminal"></div>
     </div>
 </template>
@@ -54,6 +58,12 @@ export default {
             default: TERMINAL_COLS,
         },
 
+        // Show a filter box above the output (log views)
+        filterable: {
+            type: Boolean,
+            default: false,
+        },
+
         // Mode
         // displayOnly: Only display terminal output
         // mainTerminal: Allow input limited commands and output
@@ -75,7 +85,19 @@ export default {
             lastSelection: "",
             selectionChangeDisposable: null,
             boundContextMenuHandler: null,
+            filterQuery: "",
+            filterMatchCount: 0,
+            rawLog: "",
+            pendingLine: "",
+            filterTimer: null,
         };
+    },
+
+    watch: {
+        filterQuery() {
+            clearTimeout(this.filterTimer);
+            this.filterTimer = setTimeout(() => this.applyFilter(), 200);
+        },
     },
     created() {
 
@@ -157,15 +179,82 @@ export default {
     },
 
     methods: {
+        /**
+         * What the socket writes into. For filterable terminals, output goes through
+         * onIncoming so we keep the full log and can re-filter it at any time.
+         */
+        sink() {
+            if (!this.filterable) {
+                return this.terminal;
+            }
+            return {
+                write: (data) => this.onIncoming(data),
+            };
+        },
+
+        onIncoming(data) {
+            if (typeof data !== "string") {
+                this.terminal.write(data);
+                return;
+            }
+            this.rawLog += data;
+            // Keep memory bounded (~2 MB of log text)
+            if (this.rawLog.length > 2_000_000) {
+                this.rawLog = this.rawLog.slice(this.rawLog.length - 1_500_000);
+            }
+            if (!this.filterQuery) {
+                this.terminal.write(data);
+                return;
+            }
+            this.writeFiltered(this.pendingLine + data);
+        },
+
+        stripAnsi(text) {
+            // eslint-disable-next-line no-control-regex
+            return text.replace(/\x1B\[[0-9;?]*[ -/]*[@-~]|\x1B\][^\x07]*\x07|\r/g, "");
+        },
+
+        /** Write the complete lines of `text` that match, keep the unfinished tail for later. */
+        writeFiltered(text) {
+            const lines = text.split("\n");
+            this.pendingLine = lines.pop() || "";
+            const query = this.filterQuery.toLowerCase();
+            const escaped = this.filterQuery.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const highlight = new RegExp(`(${escaped})`, "gi");
+            let out = "";
+            for (const line of lines) {
+                const clean = this.stripAnsi(line);
+                if (clean.toLowerCase().includes(query)) {
+                    // Colours are dropped on matching lines so the highlight can't break escape codes
+                    out += clean.replace(highlight, "\x1B[43m\x1B[30m$1\x1B[0m") + "\r\n";
+                    this.filterMatchCount++;
+                }
+            }
+            if (out) {
+                this.terminal.write(out);
+            }
+        },
+
+        applyFilter() {
+            this.terminal.reset();
+            this.filterMatchCount = 0;
+            this.pendingLine = "";
+            if (!this.filterQuery) {
+                this.terminal.write(this.rawLog);
+                return;
+            }
+            this.writeFiltered(this.rawLog);
+        },
+
         bind(endpoint, name) {
             // Workaround: normally this.name should be set, but it is not sometimes, so we use the parameter, but eventually this.name and name must be the same name
             if (name) {
                 this.$root.unbindTerminal(name);
-                this.$root.bindTerminal(endpoint, name, this.terminal);
+                this.$root.bindTerminal(endpoint, name, this.sink());
                 console.debug("Terminal bound via parameter: " + name);
             } else if (this.name) {
                 this.$root.unbindTerminal(this.name);
-                this.$root.bindTerminal(this.endpoint, this.name, this.terminal);
+                this.$root.bindTerminal(this.endpoint, this.name, this.sink());
                 console.debug("Terminal bound: " + this.name);
             } else {
                 console.debug("Terminal name not set");
@@ -216,7 +305,7 @@ export default {
                         const afterCursor = this.terminalInputBuffer.slice(this.cursorPosition);
                         this.terminalInputBuffer = beforeCursor + afterCursor;
                         this.cursorPosition--;
-                        
+
                         // Redraw the line
                         this.terminal.write("\b" + afterCursor + " \b".repeat(afterCursor.length + 1));
                     }
@@ -226,7 +315,7 @@ export default {
                         const beforeCursor = this.terminalInputBuffer.slice(0, this.cursorPosition);
                         const afterCursor = this.terminalInputBuffer.slice(this.cursorPosition + 1);
                         this.terminalInputBuffer = beforeCursor + afterCursor;
-                        
+
                         // Redraw the line from cursor position
                         this.terminal.write(afterCursor + " \b".repeat(afterCursor.length + 1));
                     }
@@ -325,19 +414,19 @@ export default {
                 // For main terminal, insert text at current cursor position
                 const beforeCursor = this.terminalInputBuffer.slice(0, this.cursorPosition);
                 const afterCursor = this.terminalInputBuffer.slice(this.cursorPosition);
-                
+
                 // Update the buffer with inserted text
                 this.terminalInputBuffer = beforeCursor + text + afterCursor;
-                
+
                 // Clear the current line and rewrite it
                 this.clearCurrentLine();
                 this.terminal.write(this.terminalInputBuffer);
-                
+
                 // Move cursor to the correct position (after the pasted text)
                 this.cursorPosition += text.length;
                 const backspaces = "\b".repeat(afterCursor.length);
                 this.terminal.write(backspaces);
-                
+
             } else if (this.mode === "interactive") {
                 // For interactive terminal, send directly to server
                 this.$root.emitAgent(this.endpoint, "terminalInput", this.name, text, (res) => {
@@ -416,6 +505,28 @@ export default {
 <style scoped lang="scss">
 .main-terminal {
     height: 100%;
+}
+
+.terminal-filterable {
+    display: flex;
+    flex-direction: column;
+
+    .main-terminal {
+        flex: 1;
+        min-height: 0;
+    }
+}
+
+.terminal-filter {
+    display: flex;
+    align-items: center;
+    padding: 6px 6px 8px;
+
+    input {
+        background: rgba(255, 255, 255, 0.08);
+        color: #ddd;
+        border-color: rgba(255, 255, 255, 0.15);
+    }
 }
 </style>
 

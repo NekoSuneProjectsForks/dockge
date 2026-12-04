@@ -12,12 +12,28 @@ import {
     CREATED_STACK,
     EXITED, getCombinedTerminalName,
     getComposeTerminalName, getContainerExecTerminalName,
+    PAUSED,
     RUNNING, TERMINAL_ROWS,
     UNKNOWN
 } from "../common/util-common";
 import { InteractiveTerminal, Terminal } from "./terminal";
 import { Settings } from "./settings";
 import { buildDockerCommand, spawnDocker } from "./docker-cli";
+import {
+    binfmtInstallArgs,
+    buildOverrideYAML,
+    EmulationStatus,
+    getEmulationStatus,
+    getHostPlatform,
+    getPlatformSettings,
+    getStackPlatformMode,
+    normalizePlatform,
+    PLATFORM_OVERRIDE_FILE,
+    PlatformMode,
+    PreparedPlatform,
+    resolvePlatforms,
+    writeOverride,
+} from "./platform";
 
 export interface BulkUpdateResult {
     stackName: string;
@@ -99,6 +115,26 @@ export class Stack {
     }
 
     /**
+     * `docker compose ps --format json` prints one JSON object per line on Compose
+     * >= 2.21, but a single JSON array on older versions. Return one JSON string per
+     * container either way, so callers can keep doing JSON.parse(line).
+     */
+    static jsonLines(output : string | undefined) : string[] {
+        const text = (output || "").trim();
+        if (text.startsWith("[")) {
+            try {
+                const arr = JSON.parse(text);
+                if (Array.isArray(arr)) {
+                    return arr.map((item) => JSON.stringify(item));
+                }
+            } catch (e) {
+                // fall through to line mode
+            }
+        }
+        return text.split("\n");
+    }
+
+    /**
      * Get the status of the stack from `docker compose ps --format json`
      */
     async ps() : Promise<object> {
@@ -130,10 +166,46 @@ export class Stack {
         return this._status;
     }
 
-    validate() {
-        // Check name, allows [a-z][0-9] _ - only
-        if (!this.name.match(/^[a-z0-9_-]+$/)) {
+    /**
+     * New stacks: [a-z0-9_-] only (what docker compose accepts as a project name as-is).
+     */
+    static validateNewName(name : string) {
+        if (!name.match(/^[a-z0-9_-]+$/)) {
             throw new ValidationError("Stack name can only contain [a-z][0-9] _ - only");
+        }
+    }
+
+    /**
+     * Existing stack folders may also use uppercase letters and dots (created outside Dockge),
+     * but never path separators or "..", so path.join(stacksDir, name) cannot escape stacksDir.
+     */
+    static isSafeStackName(name : string) : boolean {
+        return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && !name.includes("..");
+    }
+
+    static validateExistingName(name : string) {
+        if (!Stack.isSafeStackName(name)) {
+            throw new ValidationError("Invalid stack name");
+        }
+    }
+
+    /**
+     * The project name docker compose derives from a folder name
+     * (lowercased, characters other than [a-z0-9_-] removed).
+     */
+    static composeProjectName(name : string) : string {
+        return name.toLowerCase().replace(/[^a-z0-9_-]/g, "");
+    }
+
+    get projectName() : string {
+        return Stack.composeProjectName(this.name);
+    }
+
+    validate(isAdd = false) {
+        if (isAdd) {
+            Stack.validateNewName(this.name);
+        } else {
+            Stack.validateExistingName(this.name);
         }
 
         // Check YAML format
@@ -195,7 +267,7 @@ export class Stack {
      * @param isAdd
      */
     async save(isAdd : boolean) {
-        this.validate();
+        this.validate(isAdd);
 
         let dir = this.path;
 
@@ -227,6 +299,7 @@ export class Stack {
 
     async deploy(socket : DockgeSocket) : Promise<number> {
         const terminalName = getComposeTerminalName(socket.endpoint, this.name);
+        await this.preparePlatform(socket);
         const command = await buildDockerCommand(this.server, this.getComposeOptions("up", "-d", "--remove-orphans"), this.fullPath);
         let exitCode = await Terminal.exec(this.server, socket, terminalName, command.file, command.args, command.cwd || this.fullPath);
         if (exitCode !== 0) {
@@ -235,12 +308,19 @@ export class Stack {
         return exitCode;
     }
 
-    async delete(socket: DockgeSocket) : Promise<number> {
+    /**
+     * @param keepFiles if true, containers are removed but the stack folder (compose, .env, data) stays on disk
+     */
+    async delete(socket: DockgeSocket, keepFiles = false) : Promise<number> {
         const terminalName = getComposeTerminalName(socket.endpoint, this.name);
         const command = await buildDockerCommand(this.server, this.getComposeOptions("down", "--remove-orphans"), this.fullPath);
         let exitCode = await Terminal.exec(this.server, socket, terminalName, command.file, command.args, command.cwd || this.fullPath);
         if (exitCode !== 0) {
             throw new Error("Failed to delete, please check the terminal output for more information.");
+        }
+
+        if (keepFiles) {
+            return exitCode;
         }
 
         // Remove the stack folder
@@ -254,7 +334,7 @@ export class Stack {
 
     async updateStatus() {
         let statusList = await Stack.getStatusList(this.server);
-        let status = statusList.get(this.name);
+        let status = statusList.get(this.name) ?? statusList.get(this.projectName);
 
         if (status) {
             this._status = status;
@@ -289,7 +369,14 @@ export class Stack {
 
         // Use cached stack list?
         if (useCacheForManaged && this.managedStackList.size > 0) {
-            stackList = this.managedStackList;
+            // Copy, so stacks not managed by Dockge don't pile up in the cache, and reset
+            // statuses: a stack that was `down`ed is no longer in `compose ls` and would
+            // otherwise keep showing its last status forever.
+            stackList = new Map();
+            for (const [ name, cached ] of this.managedStackList) {
+                cached._status = CREATED_FILE;
+                stackList.set(name, cached);
+            }
         } else {
             stackList = new Map<string, Stack>();
 
@@ -332,8 +419,16 @@ export class Stack {
 
         let composeList = JSON.parse(res.stdout.toString());
 
+        // Folder names like "MyApp" or "my.app" become compose project "myapp".
+        const byProjectName = new Map<string, Stack>();
+        for (const s of stackList.values()) {
+            byProjectName.set(s.projectName, s);
+        }
+
+        const containerStates = await this.getProjectContainerStates(server, composeList);
+
         for (let composeStack of composeList) {
-            let stack = stackList.get(composeStack.Name);
+            let stack = stackList.get(composeStack.Name) || byProjectName.get(composeStack.Name);
 
             // This stack probably is not managed by Dockge, but we still want to show it
             if (!stack) {
@@ -345,7 +440,7 @@ export class Stack {
                 stackList.set(composeStack.Name, stack);
             }
 
-            stack._status = this.statusConvert(composeStack.Status);
+            stack._status = this.resolveComposeStatus(composeStack, containerStates);
             stack._configFilePath = composeStack.ConfigFiles;
         }
 
@@ -368,9 +463,10 @@ export class Stack {
         }
 
         let composeList = JSON.parse(res.stdout.toString());
+        const containerStates = await this.getProjectContainerStates(server, composeList);
 
         for (let composeStack of composeList) {
-            statusList.set(composeStack.Name, this.statusConvert(composeStack.Status));
+            statusList.set(composeStack.Name, this.resolveComposeStatus(composeStack, containerStates));
         }
 
         return statusList;
@@ -382,7 +478,9 @@ export class Stack {
      * @param status
      */
     static statusConvert(status : string) : number {
-        if (status.startsWith("created")) {
+        if (status.includes("paused") && !status.includes("running")) {
+            return PAUSED;
+        } else if (status.startsWith("created")) {
             return CREATED_STACK;
         } else if (status.includes("exited")) {
             // If one of the service is exited, we consider the stack is exited
@@ -395,13 +493,78 @@ export class Stack {
         }
     }
 
+    /**
+     * For projects that `docker compose ls` reports as partly exited while something
+     * is still running, fetch container states in ONE `docker ps` call so we can tell
+     * clean one-shot/init containers (exit 0) apart from real failures.
+     */
+    static async getProjectContainerStates(server : DockgeServer, composeList : { Name: string, Status: string }[]) : Promise<Map<string, { state: string, status: string }[]>> {
+        const map = new Map<string, { state: string, status: string }[]>();
+        const needed = composeList.some((c) => typeof c.Status === "string" && c.Status.includes("exited") && c.Status.includes("running"));
+        if (!needed) {
+            return map;
+        }
+        try {
+            const res = await spawnDocker(server, [ "ps", "-a", "--filter", "label=com.docker.compose.project", "--format", "{{json .}}" ], undefined, {
+                encoding: "utf-8",
+            });
+            for (const line of (res.stdout?.toString() || "").split("\n")) {
+                if (!line.trim()) {
+                    continue;
+                }
+                try {
+                    const c = JSON.parse(line);
+                    const labels : string = c.Labels || "";
+                    const m = labels.match(/(?:^|,)com\.docker\.compose\.project=([^,]*)/);
+                    if (!m) {
+                        continue;
+                    }
+                    const list = map.get(m[1]) || [];
+                    list.push({ state: String(c.State || "").toLowerCase(),
+                        status: String(c.Status || "") });
+                    map.set(m[1], list);
+                } catch (e) {
+                    // ignore bad line
+                }
+            }
+        } catch (e) {
+            log.debug("getProjectContainerStates", e instanceof Error ? e.message : String(e));
+        }
+        return map;
+    }
+
+    /**
+     * Like statusConvert, but a stack whose only exited containers finished with
+     * exit code 0 (init / migration / one-shot jobs) is shown as RUNNING.
+     */
+    static resolveComposeStatus(composeStack : { Name: string, Status: string }, containerStates : Map<string, { state: string, status: string }[]>) : number {
+        const status = this.statusConvert(composeStack.Status);
+        if (status !== EXITED || !composeStack.Status.includes("running")) {
+            return status;
+        }
+        const containers = containerStates.get(composeStack.Name);
+        if (!containers || containers.length === 0) {
+            return status;
+        }
+        let anyRunning = false;
+        for (const c of containers) {
+            if (c.state === "running") {
+                anyRunning = true;
+            } else if (c.state === "exited") {
+                const m = c.status.match(/Exited\s+\((\d+)\)/i);
+                if (!m || m[1] !== "0") {
+                    return EXITED;
+                }
+            }
+        }
+        return anyRunning ? RUNNING : EXITED;
+    }
+
     static async getStack(server: DockgeServer, stackName: string, skipFSOperations = false) : Promise<Stack> {
         // Reject names containing path separators or "..". Without this an
         // admin (whose requireStackAccess check is a no-op) could pass a name
         // like "../../etc" and have file operations escape the stacks dir.
-        if (!stackName.match(/^[a-z0-9_-]+$/)) {
-            throw new ValidationError("Stack name can only contain [a-z][0-9] _ - only");
-        }
+        Stack.validateExistingName(stackName);
 
         let dir = path.join(server.stacksDir, stackName);
 
@@ -435,21 +598,169 @@ export class Stack {
         return stack;
     }
 
-    getComposeOptions(command : string, ...extraOptions : string[]) {
+    /**
+     * Base `docker compose` global options (env files, compose files).
+     * @param withPlatformOverride include Dockge's generated platform override if present
+     */
+    getComposeGlobalOptions(withPlatformOverride = true) : string[] {
+        const options : string[] = [];
+
         //--env-file ./../global.env --env-file .env
-        let options = [ "compose", command, ...extraOptions ];
         if (fs.existsSync(path.join(this.server.stacksDir, "global.env"))) {
+            options.push("--env-file", "../global.env");
             if (fs.existsSync(path.join(this.path, ".env"))) {
-                options.splice(1, 0, "--env-file", "./.env");
+                options.push("--env-file", "./.env");
             }
-            options.splice(1, 0, "--env-file", "../global.env");
         }
-        console.log(options);
+
+        if (withPlatformOverride && fs.existsSync(path.join(this.path, PLATFORM_OVERRIDE_FILE))) {
+            // Using -f disables compose's automatic override loading, so add it back manually.
+            options.push("-f", this._composeFileName);
+            for (const overrideName of [ "compose.override.yaml", "compose.override.yml", "docker-compose.override.yaml", "docker-compose.override.yml" ]) {
+                if (fs.existsSync(path.join(this.path, overrideName))) {
+                    options.push("-f", overrideName);
+                    break;
+                }
+            }
+            options.push("-f", PLATFORM_OVERRIDE_FILE);
+        }
+
         return options;
+    }
+
+    getComposeOptions(command : string, ...extraOptions : string[]) {
+        return [ "compose", ...this.getComposeGlobalOptions(), command, ...extraOptions ];
+    }
+
+    /**
+     * Platform mode for this stack: x-dockge.platform in the compose file, else the node default.
+     */
+    async getPlatformMode() : Promise<PlatformMode> {
+        const own = getStackPlatformMode(this.composeYAML);
+        if (own) {
+            return own;
+        }
+        return (await getPlatformSettings()).defaultMode;
+    }
+
+    /**
+     * Decide the platform for every service and (re)write .dockge.platform.yaml.
+     * In auto mode, services whose image has no build for the host CPU fall back
+     * to another platform (e.g. linux/amd64 on an ARM64 host) and run under QEMU.
+     * When emulation is missing and auto-install is on, it is installed on the host
+     * (via the tonistiigi/binfmt helper container) before the stack starts.
+     * @param socket if given, emulation install output is shown in the stack's progress terminal
+     */
+    async preparePlatform(socket? : DockgeSocket, dryRun = false) : Promise<PreparedPlatform> {
+        const mode = await this.getPlatformMode();
+        const result : PreparedPlatform = {
+            mode,
+            decisions: [],
+            foreignPlatforms: [],
+        };
+
+        try {
+            if (mode === "native") {
+                if (!dryRun) {
+                    await writeOverride(this.path, null);
+                }
+                return result;
+            }
+
+            // Resolve the real config (env vars interpolated) without our old override.
+            const res = await spawnDocker(this.server, [ "compose", ...this.getComposeGlobalOptions(false), "config", "--format", "json" ], this.fullPath, {
+                encoding: "utf-8",
+                timeout: 60000,
+            });
+            const config = JSON.parse(res.stdout?.toString() || "{}");
+
+            // Services where the user wrote platform: themselves
+            const userPlatforms = new Set<string>();
+            try {
+                const raw = yaml.parse(this.composeYAML);
+                for (const [ name, svc ] of Object.entries(raw?.services || {})) {
+                    if (svc && typeof svc === "object" && "platform" in svc) {
+                        userPlatforms.add(name);
+                    }
+                }
+            } catch (e) {
+                // ignore, validate() already ran on save
+            }
+
+            const host = await getHostPlatform(this.server);
+            result.decisions = await resolvePlatforms(this.server, config.services || {}, mode, userPlatforms);
+
+            if (dryRun) {
+                // preview only
+            } else if (result.decisions.length === 0) {
+                await writeOverride(this.path, null);
+            } else {
+                await writeOverride(this.path, buildOverrideYAML(mode, host, result.decisions));
+                for (const d of result.decisions) {
+                    log.info("platform", `[${this.name}] ${d.service}: ${d.reason}`);
+                }
+            }
+
+            result.foreignPlatforms = [ ...new Set(result.decisions.map((d) => normalizePlatform(d.platform))) ]
+                .filter((p) => p.split("/")[1] !== host.split("/")[1]);
+
+            if (!dryRun && result.foreignPlatforms.length > 0) {
+                await this.ensureEmulation(result.foreignPlatforms, socket);
+            }
+        } catch (e) {
+            // Never block a deploy because of the platform helper; compose will report real errors.
+            log.warn("platform", `[${this.name}] platform preparation failed: ${e instanceof Error ? e.message : e}`);
+            if (dryRun) {
+                throw e;
+            }
+        }
+
+        return result;
+    }
+
+    protected async ensureEmulation(platforms : string[], socket? : DockgeSocket) {
+        const settings = await getPlatformSettings();
+        let status : EmulationStatus;
+        try {
+            status = await getEmulationStatus(this.server);
+        } catch (e) {
+            log.warn("platform", "Unable to read binfmt status: " + (e instanceof Error ? e.message : e));
+            return;
+        }
+
+        const missing = platforms.filter((p) => !status.supported.some((s) => s.split("/")[1] === p.split("/")[1]));
+        if (missing.length === 0) {
+            return;
+        }
+
+        if (!settings.autoInstallEmulation) {
+            log.warn("platform", `[${this.name}] needs emulation for ${missing.join(", ")} but auto-install is off. Install it in Settings > Docker.`);
+            return;
+        }
+
+        if (status.foreignHandlers.length > 0) {
+            // e.g. box64 / FEX already handle x86_64 binaries system-wide; don't silently take over.
+            log.warn("platform", `[${this.name}] needs emulation for ${missing.join(", ")}, but non-QEMU binfmt handlers are registered (${status.foreignHandlers.join(", ")}). Skipping auto-install; install manually in Settings > Docker if you want QEMU.`);
+            return;
+        }
+
+        log.info("platform", `[${this.name}] installing QEMU emulation for ${missing.join(", ")}`);
+        const args = binfmtInstallArgs(missing);
+        if (socket) {
+            const terminalName = getComposeTerminalName(socket.endpoint, this.name);
+            const command = await buildDockerCommand(this.server, args, this.fullPath);
+            await Terminal.exec(this.server, socket, terminalName, command.file, command.args, command.cwd || this.fullPath);
+        } else {
+            await spawnDocker(this.server, args, undefined, {
+                encoding: "utf-8",
+                timeout: 300000,
+            });
+        }
     }
 
     async start(socket: DockgeSocket) {
         const terminalName = getComposeTerminalName(socket.endpoint, this.name);
+        await this.preparePlatform(socket);
         const command = await buildDockerCommand(this.server, this.getComposeOptions("up", "-d", "--remove-orphans"), this.fullPath);
         let exitCode = await Terminal.exec(this.server, socket, terminalName, command.file, command.args, command.cwd || this.fullPath);
         if (exitCode !== 0) {
@@ -478,6 +789,26 @@ export class Stack {
         return exitCode;
     }
 
+    async pause(socket: DockgeSocket) : Promise<number> {
+        const terminalName = getComposeTerminalName(socket.endpoint, this.name);
+        const command = await buildDockerCommand(this.server, this.getComposeOptions("pause"), this.fullPath);
+        const exitCode = await Terminal.exec(this.server, socket, terminalName, command.file, command.args, command.cwd || this.fullPath);
+        if (exitCode !== 0) {
+            throw new Error("Failed to pause, please check the terminal output for more information.");
+        }
+        return exitCode;
+    }
+
+    async unpause(socket: DockgeSocket) : Promise<number> {
+        const terminalName = getComposeTerminalName(socket.endpoint, this.name);
+        const command = await buildDockerCommand(this.server, this.getComposeOptions("unpause"), this.fullPath);
+        const exitCode = await Terminal.exec(this.server, socket, terminalName, command.file, command.args, command.cwd || this.fullPath);
+        if (exitCode !== 0) {
+            throw new Error("Failed to unpause, please check the terminal output for more information.");
+        }
+        return exitCode;
+    }
+
     async serviceAction(socket: DockgeSocket, serviceName: string, action: "start" | "stop" | "restart" | "kill") : Promise<number> {
         const terminalName = getComposeTerminalName(socket.endpoint, this.name);
         const command = await buildDockerCommand(this.server, this.getComposeOptions(action, serviceName), this.fullPath);
@@ -502,6 +833,7 @@ export class Stack {
 
     async update(socket: DockgeSocket) {
         const terminalName = getComposeTerminalName(socket.endpoint, this.name);
+        await this.preparePlatform(socket);
         const pullCommand = await buildDockerCommand(this.server, this.getComposeOptions("pull"), this.fullPath);
         let exitCode = await Terminal.exec(this.server, socket, terminalName, pullCommand.file, pullCommand.args, pullCommand.cwd || this.fullPath);
         if (exitCode !== 0) {
@@ -537,6 +869,7 @@ export class Stack {
         try {
             await spawnDocker(this.server, [ "image", "prune", "-f" ], undefined, {
                 encoding: "utf-8",
+                timeout: 15 * 60 * 1000,
             });
         } catch (e) {
             log.warn("pruneDanglingImages", `Failed to prune dangling images: ${e instanceof Error ? e.message : "unknown error"}`);
@@ -544,8 +877,10 @@ export class Stack {
     }
 
     async updateForBulk(forceRestart = false): Promise<BulkUpdateResult> {
+        await this.preparePlatform();
         const pullRes = await spawnDocker(this.server, this.getComposeOptions("pull"), this.fullPath, {
             encoding: "utf-8",
+            timeout: 60 * 60 * 1000,
         });
 
         const pullOutput = `${pullRes.stdout?.toString() || ""}\n${pullRes.stderr?.toString() || ""}`.trim();
@@ -562,6 +897,7 @@ export class Stack {
             if (canRestart) {
                 await spawnDocker(this.server, this.getComposeOptions("up", "-d", "--remove-orphans"), this.fullPath, {
                     encoding: "utf-8",
+                    timeout: 30 * 60 * 1000,
                 });
                 restarted = true;
 
@@ -673,12 +1009,20 @@ export class Stack {
                 return statusList;
             }
 
-            let lines = res.stdout?.toString().split("\n");
+            let lines = Stack.jsonLines(res.stdout?.toString());
 
             for (let line of lines) {
                 try {
                     let obj = JSON.parse(line);
-                    let ports = (obj.Ports as string).split(/,\s*/).filter((s) => {
+                    let portText : string = typeof obj.Ports === "string" ? obj.Ports : "";
+                    // Older Compose versions only give structured Publishers
+                    if (!portText && Array.isArray(obj.Publishers)) {
+                        portText = obj.Publishers
+                            .filter((p : { PublishedPort?: number }) => p.PublishedPort)
+                            .map((p : { URL?: string, PublishedPort: number, TargetPort: number, Protocol?: string }) => `${p.URL || "0.0.0.0"}:${p.PublishedPort}->${p.TargetPort}/${p.Protocol || "tcp"}`)
+                            .join(", ");
+                    }
+                    let ports = portText.split(/,\s*/).filter((s) => {
                         return s.indexOf("->") >= 0;
                     });
                     if (obj.Health === "") {
@@ -725,7 +1069,7 @@ export class Stack {
             }
 
             const nameToService = new Map<string, string>();
-            for (const line of psRes.stdout.toString().split("\n")) {
+            for (const line of Stack.jsonLines(psRes.stdout.toString())) {
                 if (!line.trim()) {
                     continue;
                 }
@@ -856,7 +1200,7 @@ export class Stack {
                 return containers;
             }
 
-            for (const line of res.stdout.toString().split("\n")) {
+            for (const line of Stack.jsonLines(res.stdout.toString())) {
                 if (!line.trim()) {
                     continue;
                 }

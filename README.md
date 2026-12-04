@@ -48,7 +48,7 @@ Requirements:
      - ✅ Fedora
      - ✅ ArchLinux
   - ❌ Debian/Raspbian Buster or lower is not supported
-  - ❌ Windows (Will be supported later)
+  - ✅ Windows 10 / 11 / Server 2022+ (native, with Docker Desktop or Docker in WSL2) - see [Windows](#-windows)
 - Arch: armv7, arm64, amd64 (a.k.a x86_64)
 
 ### Basic
@@ -116,6 +116,57 @@ curl "https://dockge.kuma.pet/compose.yaml?port=5001&stacksPath=/opt/stacks" --o
 
 Interactive compose.yaml generator is available on: 
 https://dockge.kuma.pet
+
+## 🪟 Windows
+
+Dockge runs natively on Windows (no Linux VM for Dockge itself). It drives Docker through either:
+
+- **Docker Desktop** (Linux containers mode) - default, or
+- **Docker Engine inside a WSL2 distro** - pick *Settings → General → Docker Runtime Mode → Windows WSL2 docker* (and optionally the distro name).
+
+Requirements: [Node.js 22 LTS](https://nodejs.org) (22.14+), [Git](https://git-scm.com/download/win), and Docker Desktop or Docker in WSL2.
+
+```powershell
+git clone https://github.com/NekoSuneProjectsForks/dockge.git
+cd dockge
+
+# First run installs dependencies and builds the UI, then starts Dockge on http://localhost:5001
+powershell -ExecutionPolicy Bypass -File .\extra\windows\dockge.ps1
+
+# Custom stacks folder / port
+powershell -ExecutionPolicy Bypass -File .\extra\windows\dockge.ps1 -StacksDir D:\stacks -Port 5001
+
+# After git pull
+powershell -ExecutionPolicy Bypass -File .\extra\windows\dockge.ps1 -Rebuild
+```
+
+Or just double-click `extra\windows\dockge.cmd`.
+
+Notes:
+
+- Default stacks folder on Windows is `.\stacks` inside the Dockge folder. Set `-StacksDir` (or the `DOCKGE_STACKS_DIR` env var) to use another one.
+- The **Console** page opens PowerShell (or a bash shell inside your WSL distro in WSL2 mode).
+- If `npm ci` fails building `node-pty`, install *Visual Studio Build Tools* with the *Desktop development with C++* workload and run again with `-Rebuild`.
+- To run Dockge at boot, register the script as a scheduled task (*Task Scheduler → At startup*) or wrap `npx tsx ./backend/index.ts` with a service manager such as [NSSM](https://nssm.cc/).
+- Running the Dockge **container** on Docker Desktop also works, but relative bind mounts in your stacks need the stacks path to be identical inside and outside the container, which is awkward with Windows paths. The native install above avoids that.
+- AMD64-only images run on Windows on ARM through Docker Desktop's built-in emulation (see the multi-arch section above).
+
+## 🧩 AMD64 / ARM64 (multi-arch) stacks
+
+Dockge itself is published for `linux/amd64`, `linux/arm64` and `linux/arm/v7`. On top of that, every stack can choose which CPU platform its containers run as, so AMD64-only images work on ARM64 hosts (Raspberry Pi, Oracle Ampere, etc.) through QEMU emulation:
+
+| Mode | What happens |
+|------|--------------|
+| **Auto-detect** (default) | Nothing to configure. Dockge reads each image's manifest; it runs natively when it has a build for the host. If it doesn't (e.g. AMD64-only on ARM64), Dockge runs it as `linux/amd64` under emulation. |
+| **Native only** | Upstream behaviour, Docker picks the host platform. |
+| **Force AMD64 / ARM64 / ARMv7** | Every service in the stack uses that platform. |
+
+- **No compose changes are needed.** Stacks without a setting use auto-detect, so an AMD64-only image just works on an ARM64 host.
+- Overriding is optional: pick a mode in **Edit → Extra → Platform** (saved as `x-dockge:` → `platform:` in that stack's compose file), or change the default for the whole node in **Settings → Docker → Architecture & Emulation**.
+- Dockge never rewrites your compose file for this. It writes `.dockge.platform.yaml` next to it and adds it with `-f`. Services that set `platform:` themselves are left alone.
+- Emulation is provided by QEMU via the [`tonistiigi/binfmt`](https://github.com/tonistiigi/binfmt) helper container. With **Auto-install emulation** on, Dockge installs it the first time a stack needs it (and again after a reboot). You can also install/test/remove it from the settings page.
+- If another binfmt handler such as Box64 or FEX is registered, Dockge won't auto-install QEMU over it. Install it manually from the settings page if you want QEMU to handle container binaries.
+- Emulated containers are noticeably slower than native ones. Use a native image when one exists.
 
 ## How to Update
 

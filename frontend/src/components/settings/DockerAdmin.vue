@@ -56,6 +56,84 @@
         <div class="section-card shadow-box big-padding mb-4">
             <div class="section-header">
                 <div>
+                    <h4 class="mb-1">Architecture &amp; Emulation</h4>
+                    <div class="text-muted small">
+                        Run AMD64 images on ARM64 (and the other way round) with QEMU when an image has no native build.
+                    </div>
+                </div>
+                <div class="toolbar-actions">
+                    <button class="btn btn-normal btn-sm" :disabled="platformBusy" @click="loadPlatform">
+                        {{ platformBusy ? "Working..." : "Refresh" }}
+                    </button>
+                </div>
+            </div>
+
+            <div class="summary-grid mt-0 mb-3">
+                <div class="summary-card">
+                    <div class="summary-label">Docker Host</div>
+                    <div class="summary-value small-value">{{ platformStatus?.hostPlatform || "..." }}</div>
+                </div>
+                <div class="summary-card">
+                    <div class="summary-label">Can Run</div>
+                    <div class="small-value">
+                        <span v-for="p in platformStatus?.supported || []" :key="p" class="badge bg-secondary me-1 mb-1">{{ p }}</span>
+                        <span v-if="platformStatus && platformStatus.supported.length === 0" class="text-muted">unknown</span>
+                    </div>
+                </div>
+                <div class="summary-card">
+                    <div class="summary-label">Emulators (binfmt)</div>
+                    <div class="small-value">
+                        <span v-for="e in platformStatus?.emulators || []" :key="e" class="badge me-1 mb-1" :class="e.startsWith('qemu-') ? 'bg-info text-dark' : 'bg-warning text-dark'">{{ e }}</span>
+                        <span v-if="platformStatus && platformStatus.emulators.length === 0" class="text-muted">none</span>
+                    </div>
+                </div>
+            </div>
+
+            <div v-if="platformStatus && platformStatus.foreignHandlers.length > 0" class="alert alert-warning small">
+                Non-QEMU binfmt handlers are registered on this host ({{ platformStatus.foreignHandlers.join(", ") }}), e.g. Box64/FEX.
+                Dockge will not auto-install QEMU over them. Installing QEMU manually can change which handler runs x86_64 programs on the host.
+            </div>
+
+            <div class="controls-grid mb-3">
+                <div>
+                    <label class="form-label">Default stack platform</label>
+                    <select v-model="platformSettings.defaultMode" class="form-select" @change="savePlatformSettings">
+                        <option value="auto">Auto-detect from image (recommended)</option>
+                        <option value="native">Native only (upstream Dockge behaviour)</option>
+                        <option value="linux/amd64">Force AMD64 (linux/amd64)</option>
+                        <option value="linux/arm64">Force ARM64 (linux/arm64)</option>
+                        <option value="linux/arm/v7">Force ARMv7 (linux/arm/v7)</option>
+                    </select>
+                    <div class="form-text">Used by stacks that don't pick their own platform.</div>
+                </div>
+                <div>
+                    <label class="form-label">Auto-install emulation</label>
+                    <div class="form-check form-switch mt-2">
+                        <input id="autoInstallEmulation" v-model="platformSettings.autoInstallEmulation" class="form-check-input" type="checkbox" @change="savePlatformSettings">
+                        <label class="form-check-label" for="autoInstallEmulation">Install QEMU on deploy when a stack needs it</label>
+                    </div>
+                    <div class="form-text">QEMU registration is lost on reboot; Dockge re-installs it on the next deploy/start.</div>
+                </div>
+            </div>
+
+            <div class="toolbar-actions">
+                <button v-for="arch in emulationTargets" :key="'i' + arch" class="btn btn-primary btn-sm" :disabled="platformBusy" @click="installEmulation([arch])">
+                    Install {{ arch.toUpperCase() }} emulation
+                </button>
+                <button v-for="p in testTargets" :key="'t' + p" class="btn btn-normal btn-sm" :disabled="platformBusy" @click="testPlatform(p)">
+                    Test {{ p }}
+                </button>
+                <button v-if="qemuEmulators.length > 0" class="btn btn-danger btn-sm" :disabled="platformBusy" @click="uninstallEmulation">
+                    Remove QEMU emulators
+                </button>
+            </div>
+
+            <pre v-if="platformOutput" class="platform-output mt-3 mb-0">{{ platformOutput }}</pre>
+        </div>
+
+        <div class="section-card shadow-box big-padding mb-4">
+            <div class="section-header">
+                <div>
                     <h4 class="mb-1">Images</h4>
                     <div class="text-muted small">
                         Search by repository, tag, size, digest, or status.
@@ -264,6 +342,13 @@ export default {
             containerStatusFilter: "all",
             containerPage: 1,
             containerPerPage: 10,
+            platformStatus: null,
+            platformSettings: {
+                defaultMode: "auto",
+                autoInstallEmulation: true,
+            },
+            platformBusy: false,
+            platformOutput: "",
         };
     },
     computed: {
@@ -367,6 +452,23 @@ export default {
             return Math.max(1, Math.ceil(this.filteredContainers.length / this.containerPerPage));
         },
 
+        hostArch() {
+            return (this.platformStatus?.hostPlatform || "").split("/")[1] || "";
+        },
+
+        /** Foreign archs worth offering, host arch excluded. */
+        emulationTargets() {
+            return [ "amd64", "arm64", "arm" ].filter((arch) => arch !== this.hostArch);
+        },
+
+        testTargets() {
+            return [ "linux/amd64", "linux/arm64" ];
+        },
+
+        qemuEmulators() {
+            return (this.platformStatus?.emulators || []).filter((e) => e.startsWith("qemu-"));
+        },
+
         pagedContainers() {
             const start = (this.containerPage - 1) * this.containerPerPage;
             return this.filteredContainers.slice(start, start + this.containerPerPage);
@@ -377,6 +479,7 @@ export default {
             this.selectedImageIDs = [];
             this.loadImages();
             this.loadContainers();
+            this.loadPlatform();
         },
         imageSearch() {
             this.imagePage = 1;
@@ -419,8 +522,81 @@ export default {
         this.selectedEndpoint = this.endpointOptions[0]?.value ?? "";
         this.loadImages();
         this.loadContainers();
+        this.loadPlatform();
     },
     methods: {
+        loadPlatform() {
+            this.platformBusy = true;
+            this.$root.emitAgent(this.selectedEndpoint, "platformEmulationStatus", (res) => {
+                this.platformBusy = false;
+                if (res.ok) {
+                    this.platformStatus = res.status;
+                    this.platformSettings = { ...res.settings };
+                } else {
+                    this.$root.toastRes(res);
+                }
+            });
+        },
+
+        savePlatformSettings() {
+            this.$root.emitAgent(this.selectedEndpoint, "platformSetSettings", this.platformSettings, (res) => {
+                this.$root.toastRes(res);
+                if (res.ok) {
+                    this.platformSettings = { ...res.settings };
+                }
+            });
+        },
+
+        installEmulation(archs) {
+            if (this.platformStatus?.foreignHandlers?.length > 0) {
+                if (!confirm(`Other binfmt handlers are registered (${this.platformStatus.foreignHandlers.join(", ")}). Installing QEMU may take over running these binaries on the host. Continue?`)) {
+                    return;
+                }
+            }
+            this.platformBusy = true;
+            this.platformOutput = `Installing ${archs.join(", ")} emulation...`;
+            this.$root.emitAgent(this.selectedEndpoint, "platformInstallEmulation", archs, (res) => {
+                this.platformBusy = false;
+                this.$root.toastRes(res);
+                this.platformOutput = res.output || res.msg || "";
+                if (res.ok) {
+                    this.platformStatus = res.status;
+                }
+            });
+        },
+
+        uninstallEmulation() {
+            if (!confirm(`Remove ${this.qemuEmulators.join(", ")} from the host? Stacks running emulated images will stop working until it is installed again.`)) {
+                return;
+            }
+            this.platformBusy = true;
+            this.$root.emitAgent(this.selectedEndpoint, "platformUninstallEmulation", this.qemuEmulators, (res) => {
+                this.platformBusy = false;
+                this.$root.toastRes(res);
+                this.platformOutput = res.output || res.msg || "";
+                if (res.ok) {
+                    this.platformStatus = res.status;
+                }
+            });
+        },
+
+        testPlatform(platform) {
+            this.platformBusy = true;
+            this.platformOutput = `Starting a ${platform} test container...`;
+            this.$root.emitAgent(this.selectedEndpoint, "platformTest", platform, (res) => {
+                this.platformBusy = false;
+                if (!res.ok) {
+                    this.$root.toastRes(res);
+                    this.platformOutput = res.msg || "";
+                    return;
+                }
+                const r = res.result;
+                this.platformOutput = r.ok
+                    ? `${platform}: OK - container reports CPU "${r.machine}"`
+                    : `${platform}: FAILED\n${r.error}`;
+            });
+        },
+
         loadImages() {
             this.$root.emitAgent(this.selectedEndpoint, "dockerImageList", (res) => {
                 if (res.ok) {
@@ -533,6 +709,20 @@ export default {
 </script>
 
 <style scoped lang="scss">
+.small-value {
+    font-size: 0.95rem;
+    font-weight: 600;
+}
+
+.platform-output {
+    white-space: pre-wrap;
+    font-size: 0.8rem;
+    padding: 10px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.25);
+    max-height: 240px;
+    overflow: auto;
+}
 .docker-admin {
     display: grid;
     gap: 1.25rem;

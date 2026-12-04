@@ -51,6 +51,7 @@ export const CREATED_FILE = 1;
 export const CREATED_STACK = 2;
 export const RUNNING = 3;
 export const EXITED = 4;
+export const PAUSED = 5;
 
 export function statusName(status : number) : string {
     switch (status) {
@@ -62,6 +63,8 @@ export function statusName(status : number) : string {
             return "running";
         case EXITED:
             return "exited";
+        case PAUSED:
+            return "paused";
         default:
             return "unknown";
     }
@@ -77,6 +80,8 @@ export function statusNameShort(status : number) : string {
             return "active";
         case EXITED:
             return "exited";
+        case PAUSED:
+            return "paused";
         default:
             return "?";
     }
@@ -92,6 +97,8 @@ export function statusColor(status : number) : string {
             return "primary";
         case EXITED:
             return "danger";
+        case PAUSED:
+            return "warning";
         default:
             return "secondary";
     }
@@ -219,8 +226,32 @@ export function copyYAMLComments(doc : Document, src : Document) {
 
     if (doc && doc.contents && src && src.contents) {
         // @ts-ignore
-        copyYAMLCommentsItems(doc.contents.items, src.contents.items);
+        const hasLegacyOctal = copyYAMLCommentsItems(doc.contents.items, src.contents.items);
+        if (hasLegacyOctal) {
+            // Keep values like `mode: 01777` (tmpfs, file modes) written the way the user wrote them.
+            doc.setSchema("1.1");
+        }
     }
+}
+
+/**
+ * Keep how a scalar was written in the source: quote style, folded/literal blocks,
+ * and legacy octal numbers (01777). Without this the editor rewrites them on save.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function copyScalarStyle(node: any, srcNode: any): boolean {
+    if (!(node instanceof Scalar) || !(srcNode instanceof Scalar)) {
+        return false;
+    }
+    if (typeof node.value === "number" && typeof srcNode.source === "string" && /^0[0-7]+$/.test(srcNode.source)) {
+        node.value = Number.parseInt(srcNode.source, 8);
+        node.format = "OCT";
+        return true;
+    }
+    if (typeof node.value === "string" && srcNode.type && srcNode.type !== Scalar.PLAIN) {
+        node.type = srcNode.type;
+    }
+    return false;
 }
 
 /**
@@ -228,10 +259,12 @@ export function copyYAMLComments(doc : Document, src : Document) {
  * Attempts to preserve comments by matching content rather than just array indices
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function copyYAMLCommentsItems(items: any, srcItems: any) {
+function copyYAMLCommentsItems(items: any, srcItems: any): boolean {
     if (!items || !srcItems) {
-        return;
+        return false;
     }
+
+    let hasLegacyOctal = false;
 
     // First pass - try to match items by their content
     for (let i = 0; i < items.length; i++) {
@@ -240,10 +273,12 @@ function copyYAMLCommentsItems(items: any, srcItems: any) {
 
         // Try to find matching source item by content
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const srcIndex = srcItems.findIndex((srcItem: any) =>
-            JSON.stringify(srcItem.value) === JSON.stringify(item.value) &&
-            JSON.stringify(srcItem.key) === JSON.stringify(item.key)
-        );
+        // Pairs are matched by key+value, sequence entries (scalars / maps) by their own content.
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const signature = (node: any) => (node && node.key !== undefined) ? JSON.stringify([ node.key, node.value ]) : JSON.stringify(node);
+        const itemSignature = signature(item);
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const srcIndex = srcItems.findIndex((srcItem: any) => signature(srcItem) === itemSignature);
 
         if (srcIndex !== -1) {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -255,6 +290,9 @@ function copyYAMLCommentsItems(items: any, srcItems: any) {
                 item.key.comment = srcItem.key.comment;
                 item.key.commentBefore = srcItem.key.commentBefore;
             }
+
+            // Pair value (map) or the item itself (sequence of scalars)
+            hasLegacyOctal = copyScalarStyle(item.key ? item.value : item, srcItem.key ? srcItem.value : srcItem) || hasLegacyOctal;
 
             if (srcItem.comment) {
                 item.comment = srcItem.comment;
@@ -280,12 +318,21 @@ function copyYAMLCommentsItems(items: any, srcItems: any) {
                     item.value.commentBefore = srcItem.value.commentBefore;
 
                     if (item.value.items && srcItem.value.items) {
-                        copyYAMLCommentsItems(item.value.items, srcItem.value.items);
+                        hasLegacyOctal = copyYAMLCommentsItems(item.value.items, srcItem.value.items) || hasLegacyOctal;
                     }
                 }
             }
+
+            // Sequence entry that is itself a map/sequence (e.g. long-syntax volumes, tmpfs)
+            if (item.key === undefined && item.items && srcItem.items) {
+                item.commentBefore = srcItem.commentBefore;
+                item.comment = srcItem.comment;
+                hasLegacyOctal = copyYAMLCommentsItems(item.items, srcItem.items) || hasLegacyOctal;
+            }
         }
     }
+
+    return hasLegacyOctal;
 }
 
 /**

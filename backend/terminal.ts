@@ -154,7 +154,13 @@ export class Terminal {
      * Exit event handler
      * @param res
      */
+    protected exited = false;
+
     protected exit = (res : {exitCode: number, signal?: number | undefined}) => {
+        if (this.exited) {
+            return;
+        }
+        this.exited = true;
         for (const socketID in this.socketList) {
             const socket = this.socketList[socketID];
             socket.emitAgent("terminalExit", this.name, res.exitCode);
@@ -226,6 +232,20 @@ export class Terminal {
                 }
             }
         }, 3000);
+
+        // Last resort: if no exit event arrived, release the stack anyway so it
+        // doesn't stay locked with "Another operation is already running".
+        setTimeout(() => {
+            if (Terminal.terminalMap.get(this.name) === this) {
+                log.warn("Terminal", `Terminal ${this.name} did not exit after cancel, releasing it`);
+                try {
+                    this.ptyProcess?.kill("SIGKILL");
+                } catch (e) {
+                    // ignore
+                }
+                this.exit({ exitCode: 130 });
+            }
+        }, 8000);
     }
 
     /**
@@ -267,7 +287,7 @@ export class Terminal {
         return new Promise((resolve, reject) => {
             // check if terminal exists
             if (Terminal.terminalMap.has(terminalName)) {
-                reject("Another operation is already running, please try again later.");
+                reject(new Error("Another operation is already running on this stack. Wait for it to finish, or press \"Cancel Running Operation\"."));
                 return;
             }
 

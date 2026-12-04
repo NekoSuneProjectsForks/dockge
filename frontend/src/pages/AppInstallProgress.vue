@@ -42,8 +42,8 @@
                         <h4 class="mb-0">Install Console</h4>
                     </div>
                     <Terminal
-                        ref="installTerminal"
                         v-if="installRequest && terminalName"
+                        ref="installTerminal"
                         :key="terminalName"
                         :name="terminalName"
                         :endpoint="endpoint"

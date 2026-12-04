@@ -23,6 +23,7 @@ declare module 'vue' {
     Login: typeof import('./src/components/Login.vue')['default']
     NetworkInput: typeof import('./src/components/NetworkInput.vue')['default']
     OAuthAdmin: typeof import('./src/components/settings/OAuthAdmin.vue')['default']
+    Registries: typeof import('./src/components/settings/Registries.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
     Security: typeof import('./src/components/settings/Security.vue')['default']
