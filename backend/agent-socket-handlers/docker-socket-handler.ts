@@ -87,6 +87,16 @@ import { getComposeTerminalName } from "../../common/util-common";
 import { Terminal } from "../terminal";
 import { getSystemSpecs } from "../system-specs";
 import { spawnDocker } from "../docker-cli";
+import {
+    getEmulationStatus,
+    getHostPlatform,
+    getPlatformSettings,
+    installEmulation,
+    isPlatformMode,
+    setPlatformSettings,
+    testPlatform,
+    uninstallEmulation,
+} from "../platform";
 
 export class DockerSocketHandler extends AgentSocketHandler {
     private static runningBulkUpdateEndpoints = new Set<string>();
@@ -887,6 +897,130 @@ export class DockerSocketHandler extends AgentSocketHandler {
                 callbackResult({
                     ok: true,
                     specs: await getSystemSpecs(),
+                }, callback);
+            } catch (e) {
+                callbackError(e, callback);
+            }
+        });
+
+        // ---- Multi-arch / emulation ----
+
+        agentSocket.on("platformInfo", async (callback) => {
+            try {
+                checkLogin(socket);
+                callbackResult({
+                    ok: true,
+                    hostPlatform: await getHostPlatform(server),
+                    settings: await getPlatformSettings(),
+                }, callback);
+            } catch (e) {
+                callbackError(e, callback);
+            }
+        });
+
+        agentSocket.on("platformEmulationStatus", async (callback) => {
+            try {
+                checkLogin(socket);
+                await requireAdmin(socket);
+                callbackResult({
+                    ok: true,
+                    status: await getEmulationStatus(server),
+                    settings: await getPlatformSettings(),
+                }, callback);
+            } catch (e) {
+                callbackError(e, callback);
+            }
+        });
+
+        agentSocket.on("platformSetSettings", async (input : unknown, callback) => {
+            try {
+                checkLogin(socket);
+                await requireAdmin(socket);
+                if (typeof(input) !== "object" || input === null) {
+                    throw new ValidationError("Invalid settings");
+                }
+                const data = input as Record<string, unknown>;
+                await setPlatformSettings({
+                    defaultMode: isPlatformMode(data.defaultMode) ? data.defaultMode : undefined,
+                    autoInstallEmulation: typeof(data.autoInstallEmulation) === "boolean" ? data.autoInstallEmulation : undefined,
+                });
+                callbackResult({
+                    ok: true,
+                    msg: "Saved",
+                    msgi18n: true,
+                    settings: await getPlatformSettings(),
+                }, callback);
+            } catch (e) {
+                callbackError(e, callback);
+            }
+        });
+
+        agentSocket.on("platformInstallEmulation", async (archs : unknown, callback) => {
+            try {
+                checkLogin(socket);
+                await requireAdmin(socket);
+                if (!Array.isArray(archs) || archs.length === 0 || !archs.every((a) => typeof(a) === "string" && /^[a-z0-9/]+$/.test(a))) {
+                    throw new ValidationError("Invalid architecture list");
+                }
+                const output = await installEmulation(server, archs as string[]);
+                callbackResult({
+                    ok: true,
+                    msg: "Emulation installed",
+                    output,
+                    status: await getEmulationStatus(server),
+                }, callback);
+            } catch (e) {
+                callbackError(e, callback);
+            }
+        });
+
+        agentSocket.on("platformUninstallEmulation", async (emulators : unknown, callback) => {
+            try {
+                checkLogin(socket);
+                await requireAdmin(socket);
+                if (!Array.isArray(emulators) || !emulators.every((a) => typeof(a) === "string")) {
+                    throw new ValidationError("Invalid emulator list");
+                }
+                const output = await uninstallEmulation(server, emulators as string[]);
+                callbackResult({
+                    ok: true,
+                    msg: "Emulation removed",
+                    output,
+                    status: await getEmulationStatus(server),
+                }, callback);
+            } catch (e) {
+                callbackError(e, callback);
+            }
+        });
+
+        agentSocket.on("platformTest", async (platform : unknown, callback) => {
+            try {
+                checkLogin(socket);
+                await requireAdmin(socket);
+                if (typeof(platform) !== "string" || !/^linux\/[a-z0-9]+(\/v[0-9])?$/.test(platform)) {
+                    throw new ValidationError("Invalid platform");
+                }
+                callbackResult({
+                    ok: true,
+                    result: await testPlatform(server, platform),
+                }, callback);
+            } catch (e) {
+                callbackError(e, callback);
+            }
+        });
+
+        agentSocket.on("stackPlatformPreview", async (stackName : unknown, callback) => {
+            try {
+                checkLogin(socket);
+                if (typeof(stackName) !== "string") {
+                    throw new ValidationError("Stack name must be a string");
+                }
+                await requireStackAccess(socket, stackName, socket.endpoint);
+                const stack = await Stack.getStack(server, stackName);
+                callbackResult({
+                    ok: true,
+                    hostPlatform: await getHostPlatform(server),
+                    preview: await stack.preparePlatform(undefined, true),
                 }, callback);
             } catch (e) {
                 callbackError(e, callback);

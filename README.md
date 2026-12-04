@@ -117,6 +117,22 @@ curl "https://dockge.kuma.pet/compose.yaml?port=5001&stacksPath=/opt/stacks" --o
 Interactive compose.yaml generator is available on: 
 https://dockge.kuma.pet
 
+## 🧩 AMD64 / ARM64 (multi-arch) stacks
+
+Dockge itself is published for `linux/amd64`, `linux/arm64` and `linux/arm/v7`. On top of that, every stack can choose which CPU platform its containers run as, so AMD64-only images work on ARM64 hosts (Raspberry Pi, Oracle Ampere, etc.) through QEMU emulation:
+
+| Mode | What happens |
+|------|--------------|
+| **Auto** (default) | Each image runs natively when it has a build for the host. If it doesn't (e.g. AMD64-only on ARM64), Dockge runs it as `linux/amd64` under emulation. |
+| **Native only** | Upstream behaviour, Docker picks the host platform. |
+| **Force AMD64 / ARM64 / ARMv7** | Every service in the stack uses that platform. |
+
+- Pick it per stack in **Edit → Extra → Platform** (saved as `x-dockge.platform` in the compose file), or set the node default in **Settings → Docker → Architecture & Emulation**.
+- Dockge never rewrites your compose file for this. It writes `.dockge.platform.yaml` next to it and adds it with `-f`. Services that set `platform:` themselves are left alone.
+- Emulation is provided by QEMU via the [`tonistiigi/binfmt`](https://github.com/tonistiigi/binfmt) helper container. With **Auto-install emulation** on, Dockge installs it the first time a stack needs it (and again after a reboot). You can also install/test/remove it from the settings page.
+- If another binfmt handler such as Box64 or FEX is registered, Dockge won't auto-install QEMU over it. Install it manually from the settings page if you want QEMU to handle container binaries.
+- Emulated containers are noticeably slower than native ones. Use a native image when one exists.
+
 ## How to Update
 
 ```bash

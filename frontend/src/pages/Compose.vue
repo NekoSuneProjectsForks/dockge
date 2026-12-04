@@ -79,6 +79,33 @@
                 </a>
             </div>
 
+            <!-- Platform / CPU architecture -->
+            <div v-if="stack.isManagedByDockge && !isAdd && !isEditMode" class="mb-3 platform-row">
+                <span class="badge bg-secondary me-2" :title="'Set in Edit > Extra > Platform'">
+                    <font-awesome-icon icon="microchip" class="me-1" />
+                    {{ platformModeLabel(effectivePlatformMode) }}<span v-if="!stackPlatform"> (node default)</span>
+                </span>
+                <span v-if="hostPlatform" class="badge bg-dark me-2">Host: {{ hostPlatform }}</span>
+                <button class="btn btn-sm btn-normal" :disabled="platformPreviewLoading" @click="previewPlatform">
+                    {{ platformPreviewLoading ? "Checking..." : "Check image architectures" }}
+                </button>
+                <div v-if="platformPreview" class="small mt-2">
+                    <div v-if="platformPreview.mode === 'native'" class="text-muted">
+                        Native mode: Docker picks the host architecture. Images without a {{ hostPlatform }} build will fail to pull.
+                    </div>
+                    <div v-else-if="platformPreview.decisions.length === 0" class="text-success">
+                        All services run natively on {{ hostPlatform }}.
+                    </div>
+                    <ul v-else class="mb-0 ps-3">
+                        <li v-for="d in platformPreview.decisions" :key="d.service">
+                            <strong>{{ d.service }}</strong> &rarr; {{ d.platform }}
+                            <span v-if="isForeignPlatform(d.platform)" class="badge bg-warning text-dark ms-1">emulated</span>
+                            <div class="text-muted">{{ d.reason }}</div>
+                        </li>
+                    </ul>
+                </div>
+            </div>
+
             <!-- Progress Terminal -->
             <transition name="slide-fade" appear>
                 <Terminal
@@ -158,6 +185,21 @@
                                     {{ $tc("url", 2) }}
                                 </label>
                                 <ArrayInput name="urls" :display-name="$t('url')" placeholder="https://" object-type="x-dockge" />
+                            </div>
+
+                            <!-- Platform -->
+                            <div class="mb-2">
+                                <label class="form-label">Platform (CPU architecture)</label>
+                                <select v-model="stackPlatform" class="form-select">
+                                    <option value="">Node default ({{ platformModeLabel(platformDefaultMode) }})</option>
+                                    <option v-for="mode in platformModes" :key="mode" :value="mode">{{ platformModeLabel(mode) }}</option>
+                                </select>
+                                <div class="form-text">
+                                    <span v-if="hostPlatform">Docker host is <strong>{{ hostPlatform }}</strong>. </span>
+                                    Auto runs images natively and, when an image has no build for this CPU (e.g. AMD64-only on ARM64),
+                                    runs it as another platform under QEMU emulation. Emulation is slower than native.
+                                    Services with their own <code>platform:</code> are left alone. Saved as <code>x-dockge.platform</code>.
+                                </div>
                             </div>
                         </div>
                     </div>
@@ -372,6 +414,11 @@ export default {
         return {
             jsonConfig: {},
             envsubstJSONConfig: {},
+            hostPlatform: "",
+            platformDefaultMode: "auto",
+            platformModes: [ "auto", "native", "linux/amd64", "linux/arm64", "linux/arm/v7" ],
+            platformPreview: null,
+            platformPreviewLoading: false,
             yamlError: "",
             processing: true,
             showProgressTerminal: false,
@@ -505,6 +552,29 @@ export default {
             return this.jsonConfig.networks;
         },
 
+        stackPlatform: {
+            get() {
+                return this.jsonConfig?.["x-dockge"]?.platform || "";
+            },
+            set(value) {
+                if (value) {
+                    if (!this.jsonConfig["x-dockge"] || typeof this.jsonConfig["x-dockge"] !== "object") {
+                        this.jsonConfig["x-dockge"] = {};
+                    }
+                    this.jsonConfig["x-dockge"].platform = value;
+                } else if (this.jsonConfig["x-dockge"]) {
+                    delete this.jsonConfig["x-dockge"].platform;
+                    if (Object.keys(this.jsonConfig["x-dockge"]).length === 0) {
+                        delete this.jsonConfig["x-dockge"];
+                    }
+                }
+            },
+        },
+
+        effectivePlatformMode() {
+            return this.stackPlatform || this.platformDefaultMode;
+        },
+
         endpoint() {
             return this.stack.endpoint || this.$route.params.endpoint || "";
         },
@@ -557,11 +627,17 @@ export default {
             deep: true,
         },
 
+        endpoint() {
+            this.loadPlatformInfo();
+        },
+
         $route(to, from) {
 
         }
     },
     mounted() {
+        this.loadPlatformInfo();
+
         if (this.isAdd) {
             this.processing = false;
             this.isEditMode = true;
@@ -604,6 +680,46 @@ export default {
 
     },
     methods: {
+        loadPlatformInfo() {
+            this.$root.emitAgent(this.endpoint, "platformInfo", (res) => {
+                if (res.ok) {
+                    this.hostPlatform = res.hostPlatform;
+                    this.platformDefaultMode = res.settings?.defaultMode || "auto";
+                }
+            });
+        },
+
+        platformModeLabel(mode) {
+            switch (mode) {
+                case "auto": return "Auto (native, emulate if no native image)";
+                case "native": return "Native only";
+                case "linux/amd64": return "Force AMD64 (linux/amd64)";
+                case "linux/arm64": return "Force ARM64 (linux/arm64)";
+                case "linux/arm/v7": return "Force ARMv7 (linux/arm/v7)";
+                default: return mode;
+            }
+        },
+
+        isForeignPlatform(platform) {
+            if (!this.hostPlatform) {
+                return false;
+            }
+            return platform.split("/")[1] !== this.hostPlatform.split("/")[1];
+        },
+
+        previewPlatform() {
+            this.platformPreviewLoading = true;
+            this.$root.emitAgent(this.endpoint, "stackPlatformPreview", this.stack.name, (res) => {
+                this.platformPreviewLoading = false;
+                if (res.ok) {
+                    this.hostPlatform = res.hostPlatform;
+                    this.platformPreview = res.preview;
+                } else {
+                    this.$root.toastRes(res);
+                }
+            });
+        },
+
         startServiceStatusTimeout() {
             clearTimeout(serviceStatusTimeout);
             serviceStatusTimeout = setTimeout(async () => {
@@ -1015,6 +1131,10 @@ export default {
 
 <style scoped lang="scss">
 @import "../styles/vars.scss";
+
+.platform-row ul li {
+    margin-bottom: 4px;
+}
 
 .terminal {
     height: 200px;
